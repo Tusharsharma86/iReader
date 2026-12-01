@@ -5,7 +5,7 @@
  *  2. Headline echo removal — drops first sentence if it restates the title
  *  3. Sentence-level near-dedup (Jaccard ≥ 0.80 OR TF-IDF cosine ≥ 0.75)
  *  4. Caption removal
- *  5. 2500-word safety cap (mega-pages only)
+ *  5. 8000-word safety cap (mega-pages only)
  *
  * TextRank + MMR selection + 500-word cap were removed: they summarised
  * rather than cleaned, so the "Full Article" tab silently showed at most
@@ -17,9 +17,10 @@
 const BOILERPLATE_PATTERNS: RegExp[] = [
   /subscribe\s+(to|for)\s+(our|the|this)/i,
   /sign\s+up\s+for\s+(our|the|this|free)/i,
-  /newsletter/i,
+  /\b(?:our|this|free|daily|weekly)\s+newsletters?\b/i,
+  /^\s*newsletters?\b/i,
   /click\s+here\s+to\s+(read|subscribe|learn|see|view)/i,
-  /read\s+more\s*(:|at|on|in|about)?/i,
+  /^\s*read\s+more\b/i,
   /also\s+read\s*:/i,
   /follow\s+us\s+on/i,
   /share\s+this\s+article/i,
@@ -28,7 +29,7 @@ const BOILERPLATE_PATTERNS: RegExp[] = [
   /terms\s+of\s+(use|service)/i,
   /privacy\s+policy/i,
   /cookie\s+(policy|notice|consent)/i,
-  /advertisement/i,
+  /^\s*(?:advertisement|ad|sponsored)\s*[:\-–]?\s*$/i,
   /sponsored\s+(content|by|post)/i,
   /this\s+article\s+(first\s+appeared|was\s+(originally\s+)?published)/i,
   /originally\s+published\s+(in|on|at|by)/i,
@@ -37,8 +38,8 @@ const BOILERPLATE_PATTERNS: RegExp[] = [
   /you\s+may\s+also\s+like/i,
   /recommended\s+for\s+you/i,
   /most\s+read\s*:/i,
-  /trending\s+(now|stories)/i,
-  /watch\s+(the\s+)?video\s*(:|above|below)?/i,
+  /^\s*trending\s+(now|stories)/i,
+  /^\s*watch\s+(the\s+)?video\s*(:|above|below)?/i,
   /loading\s*\.\.\./i,
   /^\s*(get|have)\s+the\s+(latest|best|top)\s+news/i,
   /join\s+our\s+(mailing\s+list|community)/i,
@@ -69,6 +70,43 @@ const JUNK_STOP_RE =
 
 function findJunkStopIndex(paragraphs: string[]): number {
   return paragraphs.findIndex((p) => JUNK_STOP_RE.test(p));
+}
+
+// News-reader / publisher chrome that leaks into article bodies: author
+// bios, podcast "how to subscribe" blocks, app-download and follow-us
+// prompts, syndication notices. Unambiguous — never real reporting.
+const READER_JUNK_PATTERNS: RegExp[] = [
+  /^[A-Z][\w.'’-]+(?:\s+[A-Z][\w.'’-]+){1,3}\s+is\s+(?:a|an|the)\s+(?:[a-z]+\s+){0,3}(?:reporter|writer|editor|correspondent|journalist|columnist|contributor|producer|analyst|host)\b/,
+  /\bjoined\s+(?:The\s+Verge|WIRED|Wired|Ars\s+Technica|TechCrunch|Engadget|the\s+publication)\s+in\s+(?:19|20)\d{2}\b/i,
+  /\bif you(?:'|’)re on an iphone or ipad\b|\bopen the app called podcasts\b|\bsubscribe for free to get every episode\b|\bwherever you (?:get|listen to) (?:your )?podcasts\b|\blisten to this week(?:'|’)s podcast\b/i,
+  /\byou can (?:also )?follow\b.{0,120}\bon\s+(?:bluesky|twitter|x|threads|instagram|mastodon|linkedin)\b/i,
+  /\bwrite to us at\b/i,
+  /\b(?:download|get|install)\s+(?:the\s+)?[\w\s&]{0,40}\bnews\s+app\b/i,
+  /\bfollow\s+(?:us\s+)?on\s+(?:google\s+news|whatsapp|telegram)\b/i,
+  /\bjoin\s+our\s+(?:whatsapp|telegram)\s+(?:channel|group)\b/i,
+  /\bclick\s+here\s+to\s+(?:join|follow|download|install)\b/i,
+  /\bcatch\s+all\s+the\s+(?:latest|business|breaking)\b/i,
+  /\bstay\s+(?:updated|informed)\s+with\s+the\s+latest\b/i,
+  /\b(?:this|the)\s+(?:story|article|report|copy)\s+has\s+not\s+been\s+edited\s+by\b/i,
+  /\bauto-?generated\s+from\s+a\s+syndicated\s+feed\b/i,
+  /^\s*\(?\s*with\s+inputs\s+from\s+(?:agencies|pti|ani|ians|reuters)\s*\)?\.?\s*$/i,
+  /^\s*(?:disclaimer|about the author)\s*:/i,
+  /^\s*(?:live\s+updates?\s+(?:from|on)|related|see also|also watch|must read)\s*[:\-–]?\s/i,
+];
+
+function isReaderJunk(p: string): boolean {
+  return READER_JUNK_PATTERNS.some((re) => re.test(p.trim()));
+}
+
+// Footer chrome usually starts one block and everything after it is more
+// chrome (bio → podcast links → newsletter). Cut the tail there — but only
+// in the back half, so a bio/promo near the top never truncates the story.
+function cutReaderFooter(paragraphs: string[]): string[] {
+  const minIdx = Math.max(2, Math.floor(paragraphs.length * 0.5));
+  for (let i = minIdx; i < paragraphs.length; i++) {
+    if (isReaderJunk(paragraphs[i]!)) return paragraphs.slice(0, i);
+  }
+  return paragraphs;
 }
 
 function isBoilerplate(sentence: string): boolean {
@@ -382,7 +420,18 @@ export function cleanArticleParagraphs(
   // A false hit on paragraph 0 would blank the whole article, so only trust
   // the cut when it leaves genuine content before it.
   const stopIdx = findJunkStopIndex(rawParagraphs);
-  const truncatedParagraphs = stopIdx > 0 ? rawParagraphs.slice(0, stopIdx) : rawParagraphs;
+  const junkCut = stopIdx > 0 ? rawParagraphs.slice(0, stopIdx) : rawParagraphs;
+  // News-reader chrome: cut the footer tail, then drop stray junk blocks
+  // (author bio, podcast/app prompts) and exact repeats anywhere.
+  const seenParas = new Set<string>();
+  const truncatedParagraphs = cutReaderFooter(junkCut).filter((p) => {
+    if (isReaderJunk(p)) return false;
+    const key = p.replace(/\s+/g, ' ').trim().toLowerCase();
+    if (seenParas.has(key)) return false;
+    seenParas.add(key);
+    return true;
+  });
+  if (truncatedParagraphs.length === 0) truncatedParagraphs.push(...junkCut);
 
   const originalParagraphs = [...truncatedParagraphs];
 
@@ -440,7 +489,7 @@ export function cleanArticleParagraphs(
 
   // Generous safety cap for mega-pages only (Full Article must stay full —
   // summarisation is the Summary tab's job).
-  const TARGET_WORDS = 2500;
+  const TARGET_WORDS = 8000;
   let wc = 0;
   const cleanedParagraphs: string[] = [];
   outer: for (const ps of paraSentences) {

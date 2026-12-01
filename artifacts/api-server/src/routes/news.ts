@@ -5356,7 +5356,26 @@ router.get("/article/prefetch", (req, res) => {
 // ----- On-demand AI summary -----
 // Accepts paragraphs + optional type ("summary" | "fiveWs" | "eli5").
 // Cached 24 h per url+type so repeat taps are instant.
-type AiSummaryEntry = { at: number; bullets: string[]; summary: string; fiveWs: string[]; eli5: string };
+type AiSummaryEntry = { at: number; bullets: string[]; summary: string; fiveWs: string[]; eli5: string; keyPeople?: string[]; keyCompanies?: string[] };
+
+// Article-reader entity pills drive entity follows, so junk here pollutes the
+// user's feed tuning. Drop roles, metrics, chrome and dupes from AI lists.
+const ENTITY_JUNK_RE = /^(?:ceos?|cfo|coo|cto|md|vp|pm|cm|mp|mla|chairman|chairwoman|minister|president|spokesperson|official|officials|gdp|gst|ipo|eps|ebit(?:da)?|usd|inr|eur|ai|quick read|read more|full story|news|report|reports|the company|the government|police)$/i;
+function cleanAiEntities(v: unknown, max: number): string[] {
+  if (!Array.isArray(v)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of v) {
+    const s = String(raw ?? '').replace(/\s+/g, ' ').trim();
+    if (s.length < 2 || s.length > 60 || ENTITY_JUNK_RE.test(s)) continue;
+    const k = s.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(s);
+    if (out.length >= max) break;
+  }
+  return out;
+}
 // Forgiving parse shared by the usability guard and the response builder, so
 // "is this answer good enough to serve?" is decided by exactly the same code
 // that builds what gets served. Strips code fences, pulls out the first {...}
@@ -5382,7 +5401,7 @@ function numbersGrounded(generated: string, source: string): boolean {
   return generatedNums.every((n) => srcNums.has(n));
 }
 
-function parseSummaryJson(raw: string): { bullets?: string[]; summary?: string; fiveWs?: string[]; eli5?: string } {
+function parseSummaryJson(raw: string): { bullets?: string[]; summary?: string; fiveWs?: string[]; eli5?: string; keyPeople?: unknown; keyOrganizations?: unknown; keyCompanies?: unknown } {
   const cleaned = (raw ?? "").replace(/```json|```/g, "").trim();
   try { return JSON.parse(cleaned); } catch { /* try harder below */ }
   try {
@@ -5435,7 +5454,7 @@ function aiPrompt(
   // outrank grounding, so this rule is stated last and marked as overriding.
   const groundingRule = ' NEVER introduce a number, date, percentage, price, or statistic that does not appear in the article. If the article gives no figure, write the claim without one — "energy prices fell" is correct; "energy prices fell 12%" when the article states no percentage is a fabrication. This rule OVERRIDES the instruction to be specific.';
   // Token budget = ~1.6x word target, plus 200 for bullets + JSON overhead.
-  const summaryTokens = Math.round(maxWords * 1.6) + 250;
+  const summaryTokens = Math.round(maxWords * 1.6) + 330;
   switch (type) {
     case "fiveWs":
       return {
@@ -5478,7 +5497,7 @@ ${dateLine}Article: ${text}`,
         prompt: `You are an experienced news editor writing for an intelligent, time-pressed reader. Write a story-style summary of this article that reads like sharp journalism, not a mechanical shortening. Return ONLY a valid JSON object, no prose before or after, no markdown fences.
 
 Schema:
-{"summary":"<news-style narrative, ${wordRange} words, ${paraCount} paragraphs separated by \\n\\n. Plain journalistic prose. NO bullets, NO headers.>","bullets":[${bulletExamples}]}
+{"summary":"<news-style narrative, ${wordRange} words, ${paraCount} paragraphs separated by \\n\\n. Plain journalistic prose. NO bullets, NO headers.>","bullets":[${bulletExamples}],"keyPeople":["<full name of a real human named in the article>"],"keyOrganizations":["<company, brand, government body, agency, party, institution named in the article>"]}
 
 Editorial rules:
 - Lead with the single most important fact, not a scene-setting preamble.
@@ -5494,6 +5513,8 @@ Hard rules:
 - "summary" MUST be ${wordRange} words across ${paraCount} paragraphs separated by \\n\\n.
 - "bullets" array MUST have EXACTLY ${keyPoints} entries.
 - Each bullet is 1-2 COMPLETE sentences, ~30-40 words — never a sentence fragment, never cut off mid-thought.
+- "keyPeople": up to 6 real individual humans, full names as written in the article, most central first. Brands named after people (Louis Vuitton, Ralph Lauren) are ORGANIZATIONS, not people. Never job titles ("CEO", "minister"), never page/UI text.
+- "keyOrganizations": up to 6 companies, brands, publications, governments, agencies, parties, courts, institutions named in the article, most central first. Never job titles, metrics or currencies (CEO, GDP, IPO, USD). Use [] when none.
 
 ${dateLine}Article:
 ${text}`,
@@ -5625,7 +5646,7 @@ router.post("/ai-summary", async (req, res) => {
   // v6 — added publish-date anchor + titles/office grounding rule (same fix
   // as Deep Dive v19) — this prompt had ZERO date context, worse than Deep
   // Dive which at least got a headline. Bump invalidates stale caches.
-  const cacheKey = `${url}:${type}:v7:${maxWords ?? 'd'}:${keyPoints ?? 'd'}:${eli5Tone ?? 'd'}`;
+  const cacheKey = `${url}:${type}:${type === "summary" ? "v8" : "v7"}:${maxWords ?? 'd'}:${keyPoints ?? 'd'}:${eli5Tone ?? 'd'}`;
   const hashKey = createHash("md5").update(cacheKey).digest("hex");
   const diskPath = `/tmp/ai-summary-${hashKey}.json`;
 
@@ -5750,6 +5771,8 @@ router.post("/ai-summary", async (req, res) => {
       summary: typeof parsed.summary === "string" ? parsed.summary : "",
       fiveWs: Array.isArray(parsed.fiveWs) ? parsed.fiveWs.slice(0, 5) : [],
       eli5: typeof parsed.eli5 === "string" ? parsed.eli5 : "",
+      keyPeople: cleanAiEntities(parsed.keyPeople, 6),
+      keyCompanies: cleanAiEntities(parsed.keyOrganizations ?? parsed.keyCompanies, 6),
     };
 
     // Fabrication monitor (see groundingSource above): never blocks a response,

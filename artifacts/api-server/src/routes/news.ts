@@ -4915,7 +4915,7 @@ function cleanHtmlFragment(html: string): string {
 // Result is capped at IMG_CAP images and BLOCK_CAP total blocks.
 function htmlToContentBlocks(rawHtmlChunk: string): ContentBlock[] {
   const IMG_CAP = 5;
-  const BLOCK_CAP = 80;
+  const BLOCK_CAP = 220;
   const BAD_SRC_RE = /pixel|tracking|analytics|sprite|icon|logo|avatar|emoji|share|social|placeholder|spacer|1x1\.|\.gif\?|adsystem|doubleclick/i;
   const PARA_RE = /<(p|li)\b[^>]*>([\s\S]*?)<\/\1>/gi;
   const IMG_RE = /<img\b[^>]*>/gi;
@@ -4998,7 +4998,26 @@ function htmlToParagraphs(rawHtmlChunk: string): string[] {
       if (words > 30 && sentenceStarts / words > 0.06) return false;
       return true;
     })
-    .slice(0, 60);
+    .slice(0, 200);
+}
+
+// Inner HTML of the element whose opening tag starts at `start`, matching
+// nested same-name tags. A lazy `<div>([\s\S]*?)</div>` regex stops at the
+// FIRST inner </div>, which silently cut most articles after a paragraph or
+// two — this walks open/close tags instead.
+function balancedInner(html: string, start: number, tag: string): string {
+  const openEnd = html.indexOf(">", start);
+  if (openEnd < 0) return "";
+  const re = new RegExp(`<(/?)${tag}\\b[^>]*>`, "gi");
+  re.lastIndex = openEnd + 1;
+  let depth = 1;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) !== null) {
+    if (m[0].endsWith("/>")) continue;
+    depth += m[1] ? -1 : 1;
+    if (depth === 0) return html.slice(openEnd + 1, m.index);
+  }
+  return html.slice(openEnd + 1);
 }
 
 // Pull the most likely article body using simple structural heuristics.
@@ -5018,24 +5037,26 @@ function extractArticleBody(html: string): {
   const title = titleMatch?.[1] ? decodeArticleEntities(titleMatch[1]).trim() : undefined;
 
   // Prefer <article>...</article>
-  const articleMatches = [...html.matchAll(/<article\b[^>]*>([\s\S]*?)<\/article>/gi)];
+  const articleMatches = [...html.matchAll(/<article\b[^>]*>/gi)];
   if (articleMatches.length > 0) {
     // Pick the largest article block.
     const biggest = articleMatches
-      .map((m) => m[1] ?? "")
+      .map((m) => balancedInner(html, m.index ?? 0, "article"))
       .reduce((a, b) => (b.length > a.length ? b : a), "");
     if (biggest.length > 500) return { bodyHtml: biggest, title };
   }
 
   // Look for common article body containers (itemprop, role, class hints).
-  const containerPatterns: RegExp[] = [
-    /<div[^>]+itemprop=["']articleBody["'][^>]*>([\s\S]*?)<\/div>/i,
-    /<div[^>]+(?:class|id)=["'][^"']*(?:article-body|articleBody|post-body|entry-content|c-entry-content|story-body|prose|article__body)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i,
-    /<main\b[^>]*>([\s\S]*?)<\/main>/i,
+  const containerPatterns: Array<[RegExp, string]> = [
+    [/<div[^>]+itemprop=["']articleBody["'][^>]*>/i, "div"],
+    [/<div[^>]+(?:class|id)=["'][^"']*(?:article-body|articleBody|post-body|entry-content|c-entry-content|story-body|prose|article__body)[^"']*["'][^>]*>/i, "div"],
+    [/<main\b[^>]*>/i, "main"],
   ];
-  for (const re of containerPatterns) {
+  for (const [re, tag] of containerPatterns) {
     const m = re.exec(html);
-    if (m?.[1] && m[1].length > 500) return { bodyHtml: m[1], title };
+    if (!m) continue;
+    const inner = balancedInner(html, m.index, tag);
+    if (inner.length > 500) return { bodyHtml: inner, title };
   }
 
   // Fallback: <body>

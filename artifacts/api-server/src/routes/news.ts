@@ -779,6 +779,8 @@ type NewsDataArticle = {
   pubDate?: string;
   image_url?: string | null;
   category?: string[] | null;
+  // Publisher's own RSS <category>/<atom:category> tags ("Deals", "Shopping").
+  tags?: string[];
 };
 
 type RssSource = {
@@ -902,7 +904,67 @@ const EXTRA_SE_RE = /\b(world cup|t20 world cup|asia cup|champions trophy|movies
 // tournaments, named players, and generic markers like "lifts trophy".
 const EXTRA_SPORTS_RE = /\b(french open|roland garros|us open(?:\s+tennis)?|australian open|monte carlo masters|atp|wta|grand slam|davis cup|laver cup|indian wells|miami open|madrid open|italian open|cincinnati open|paris masters|champion(?:ship)?s? trophy|lifts? (?:the )?trophy|wins? (?:the )?title|wins? (?:gold|silver|bronze)|gold medal|silver medal|bronze medal|podium finish|coach (?:fired|sacked|hired|appointed)|head coach|defending champion|reigning champion|knocked out|advances? to (?:final|semi|quarter)|reaches? (?:final|semi|quarter)|seeded|wildcard|qualifier|nadal|federer|djokovic|alcaraz|sinner|medvedev|swiatek|sabalenka|andreeva|gauff|rybakina|paolini|pegula|jabeur|kyrgios|tsitsipas|zverev|ruud|fritz|tiafoe|raducanu|tennis player|tennis star|grand prix|qualifying round|qualifying race|race winner|race results|pole position|fastest lap|pit stop|pit lane|hamilton (?:wins|leads|crashes)|verstappen|leclerc|norris|piastri|russell|alonso|sainz|formula one|f1 grand prix|moto ?gp|nascar|indycar|grand final|grand slam title|gold cup|copa america|euros? \d{4}|nations league|hat.?trick|brace|own goal|own.?goal|sent off|red card|yellow card|stoppage time|extra time|aggregate score|league standings|fixture (?:announced|released)|table topper|table toppers|league title|championship win|finals? mvp|series mvp|playoff (?:berth|spot|win|loss|game)|coaching change|trade rumor|rumour|trade deadline|free agent|salary cap|\d+-run (?:win|victory|loss|defeat|margin|lead|deficit|target)|run (?:chase|target|rate|machine)|perfect start.{0,40}(?:win|beat|defeat|match)|maintain.{0,20}(?:perfect|winning) start|sloppy (?:batting|bowling|fielding|scotland|england|india|pakistan|australia)|overs? (?:left|remaining)|super over|powerplay|death overs?|duckworth.?lewis|net run rate|nrr|qualify(?:ing)? (?:for|to) super|group stage (?:win|loss|match)|match winner|man of the match|player of the match|innings victory|by \d+ (?:runs|wickets)|tour (?:match|game)|warm.?up (?:match|game)|squad (?:named|announced|selected|revealed) for|playing (?:xi|eleven)|first.?class cricket|county cricket|domestic cricket)\b/i;
 
+// ----- Shopping / deals / marketing filter -----
+// Gadget deals, Black Friday roundups, gift guides and sponsored posts are
+// affiliate marketing, not news. Scored rather than keyword-banned so real
+// business stories survive: "Microsoft's $10B deal with OpenAI", "US-China
+// trade deal", "Black Friday online sales hit a record $11B" all stay.
+//
+// STRONG = one hit is enough. WEAK = needs two, or one plus a price.
+
+// Publisher tags / URL paths that are commerce sections.
+const COMMERCE_TAG_RE = /^(?:deals?|shopping|commerce|sponsored|partner(?:\s+content)?|gift\s*guides?|gifts?|black\s+friday|cyber\s+monday|prime\s+day|coupons?|buying\s+guides?|best\s+of|reviews?\s*&\s*deals|offers?)$/i;
+const COMMERCE_URL_RE = /\/(?:deals?|shopping|commerce|coupons?|sponsored|partner-content|gift-guides?|gifts?|best-buys|buying-guides?)(?:\/|-|$)|[/-](?:black-friday|cyber-monday|prime-day|deal-alert)[/-]|\/best-[a-z0-9-]*(?:deals|gifts|to-buy)\b/i;
+
+const COMMERCE_STRONG_RE = new RegExp([
+  // Shopping-event + buying intent ("Black Friday sales" alone = market news)
+  String.raw`\b(?:black friday|cyber monday|cyber week|prime (?:big )?(?:deal )?days?|big billion days|great indian festival|boxing day|singles'? day|11\.11|labor day|memorial day|presidents'? day|back.to.school|holiday)\b.{0,40}\b(?:deals?|discounts?|offers?|savings?|bargains?|steals?|doorbusters?|coupons?|on sale|sale on|sale price|price drops?|lowest prices?|best buys?)\b`,
+  String.raw`\b(?:deals?|discounts?|offers?|savings?|bargains?)\b.{0,30}\b(?:black friday|cyber monday|cyber week|prime day|big billion days|great indian festival|boxing day)\b`,
+  // Deal-post grammar
+  String.raw`\b(?:best|top|early|biggest|last.chance|lightning|daily|weekend|today'?s|exclusive|hot|epic)\s+(?:[\w-]+\s+){0,3}deals?\b`,
+  String.raw`\bdeals?\s+(?:on|of the (?:day|week)|alert|roundup|we(?:'ve| have) found|you can (?:still )?(?:get|buy|shop))\b`,
+  String.raw`\b(?:the\s+)?deal:\s`,
+  String.raw`\bdeal\s+(?:price|hunters?|drops?)\b`,
+  // Price-off phrasing
+  String.raw`(?:[$£€₹]|rs\.?\s?)\d[\d,.]*\s*(?:off|discount|cheaper|savings?)\b`,
+  String.raw`\b(?:save|saving|get|take|grab)\s+(?:up to\s+)?(?:[$£€₹]|rs\.?\s?)?\d[\d,.]*%?\s*(?:off|on|with)\b`,
+  String.raw`\b\d{1,2}\s*(?:%|percent)\s+off\b`,
+  String.raw`\b(?:is|are|drops? to|falls? to|down to|now|just|only)\s+(?:[$£€₹]|rs\.?\s?)\d[\d,.]*\s+(?:right now|today|at (?:amazon|best buy|walmart|target|flipkart|croma)|on (?:amazon|flipkart))\b`,
+  String.raw`\b(?:record|all.time|lowest|new)\s+low(?:est)?\s+prices?\b|\ball.time low\b|\blowest (?:ever )?price\b`,
+  String.raw`\b(?:promo|coupon|discount|voucher|referral|offer)\s+codes?\b|\bcashback\b|\bbank offers?\b|\bexchange offers?\b|\bno.cost emi\b`,
+  // Gift guides / buyer's guides / sponsored
+  String.raw`\bgift(?:s| guide| ideas)\s+(?:for|under|to)\b|\b(?:holiday|christmas|diwali|father'?s day|mother'?s day|valentine'?s)\s+gift(?:s| guide| ideas)\b|\bstocking stuffers?\b`,
+  String.raw`\bbest\s+[\w\s-]{2,40}\s+(?:to buy|you can buy|for \d{4}|in \d{4}|right now|under (?:[$£€₹]|rs\.?\s?)\d)\b|\bbuying guide\b|\bbuyer'?s guide\b`,
+  String.raw`\(sponsored\)|\bsponsored (?:post|content|by)\b|\bpartner content\b|\bpaid (?:post|partnership)\b|\bin partnership with\b|\bbrought to you by\b`,
+  String.raw`\b(?:shop|buy) (?:now|it now|here|the deal)\b|\bwhere to buy\b|\bpre.?order (?:deals?|offers?|now)\b`,
+].join("|"), "i");
+
+const COMMERCE_WEAK_RE = /\b(?:deals?|discounts?|discounted|on sale|sale price|bargains?|savings|cheapest|cheaper than ever|price cut|price drop|bundles?|steal)\b/gi;
+// Retail-sized price, not "$40 billion valuation" / "₹500 crore".
+const PRICE_RE = /(?:[$£€₹]|rs\.?\s?)\d[\d,.]*(?!\s*(?:k\b|m\b|b\b|bn|mn|million|billion|trillion|crore|lakh|cr\b))/i;
+// Business-deal context: these "deals" are news.
+const BUSINESS_DEAL_RE = /\b(?:trade|licensing|acquisition|merger|takeover|buyout|funding|investment|nuclear|peace|ceasefire|cloud|chip|supply|content|partnership|multi.?billion|\$\d+(?:\.\d+)?\s*(?:b|bn|billion|m|mn|million))\s+deal\b|\bdeal\s+(?:with|to (?:acquire|buy|merge|supply|build)|talks|worth|valued)\b|\bsigns?\s+(?:a\s+)?deal\b/i;
+
+function isCommerceArticle(article: NewsDataArticle): boolean {
+  if ((article.tags ?? []).some((t) => COMMERCE_TAG_RE.test(t.trim()))) return true;
+  if (article.link && COMMERCE_URL_RE.test(article.link)) return true;
+  const title = article.title ?? "";
+  const text = `${title} ${(article.description ?? "").slice(0, 300)}`;
+  // Product reviews are journalism unless they push a price or a deal.
+  if (/\breview\b/i.test(title) && !PRICE_RE.test(title) && !/\bdeals?\b/i.test(title)) return false;
+  // Headline decides; description can only confirm. A news story that
+  // mentions a sale in paragraph two isn't marketing.
+  if (COMMERCE_STRONG_RE.test(title)) return !BUSINESS_DEAL_RE.test(title) || PRICE_RE.test(title);
+  if (BUSINESS_DEAL_RE.test(text)) return false;
+  const weakTitle = (title.match(COMMERCE_WEAK_RE) ?? []).length;
+  const weakAll = (text.match(COMMERCE_WEAK_RE) ?? []).length;
+  if (weakTitle >= 1 && PRICE_RE.test(title)) return true;
+  if (weakTitle >= 2) return true;
+  return weakTitle >= 1 && weakAll >= 3 && COMMERCE_STRONG_RE.test(text);
+}
+
 function isSportsOrEntertainment(article: NewsDataArticle): boolean {
+  if (isCommerceArticle(article)) return true;
   const text = `${article.title ?? ""} ${article.description ?? ""}`.slice(0, 300);
   return SPORTS_ENTERTAINMENT_RE.test(text)
     || EXTRA_SE_RE.test(text)
@@ -1293,6 +1355,7 @@ function parseRssFeed(
         pubDate: pubDateIso,
         image_url: imageUrl,
         category: [category],
+        tags: asArray(item["category"] as unknown).map((c) => pickText(c) || String((c as Record<string, unknown>)?.["@_term"] ?? "")).filter(Boolean),
       };
     });
   }
@@ -1336,6 +1399,7 @@ function parseRssFeed(
         pubDate: published ? new Date(published).toISOString() : undefined,
         image_url: imageUrl,
         category: ["technology"],
+        tags: asArray(entry["category"] as unknown).map((c) => String((c as Record<string, unknown>)?.["@_term"] ?? (c as Record<string, unknown>)?.["@_label"] ?? pickText(c))).filter(Boolean),
       };
     });
   }
@@ -4123,6 +4187,7 @@ function briefIsJunk(headline: string): boolean {
   if (!headline) return true;
   if (BRIEF_DEVANAGARI_RE.test(headline)) return true;
   if (BRIEF_BLOCKED_RE.test(headline)) return true;
+  if (isCommerceArticle({ title: headline } as NewsDataArticle)) return true;
   // Live blogs are a rolling feed, not a story: they have no stable summary and
   // read as nonsense a few hours later, which is the whole life of a briefing.
   if (BRIEF_LIVE_BLOG_RE.test(headline)) return true;

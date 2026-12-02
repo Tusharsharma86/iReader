@@ -5121,6 +5121,36 @@ function balancedInner(html: string, start: number, tag: string): string {
 
 // Pull the most likely article body using simple structural heuristics.
 // Tries <article>, then common article containers, and falls back to <body>.
+// Full story text publishers embed for search engines (schema.org
+// NewsArticle.articleBody in <script type="application/ld+json">). Clean,
+// no chrome, and present on most Indian news sites.
+function jsonLdArticleParagraphs(html: string): string[] {
+  let body = "";
+  const walk = (v: unknown): void => {
+    if (!v || typeof v !== "object") return;
+    if (Array.isArray(v)) { v.forEach(walk); return; }
+    const o = v as Record<string, unknown>;
+    if (typeof o["articleBody"] === "string" && (o["articleBody"] as string).length > body.length) body = o["articleBody"] as string;
+    for (const k of ["@graph", "mainEntity", "mainEntityOfPage", "hasPart"]) walk(o[k]);
+  };
+  for (const m of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try { walk(JSON.parse((m[1] ?? "").trim())); } catch { /* malformed JSON-LD — skip */ }
+  }
+  if (body.length < 200) return [];
+  const text = decodeArticleEntities(body.replace(/<[^>]+>/g, " ")).replace(/\r/g, "");
+  let paras = text.split(/\n\s*\n|\n/).map((t) => t.replace(/\s+/g, " ").trim()).filter((t) => t.length > 30);
+  // One wall of text → regroup into ~3-sentence paragraphs.
+  if (paras.length <= 1) {
+    const sentences = text.replace(/\s+/g, " ").match(/[^.!?]+[.!?]+["'”’)]*\s*|[^.!?]+$/g) ?? [];
+    paras = [];
+    for (let i = 0; i < sentences.length; i += 3) {
+      const chunk = sentences.slice(i, i + 3).join("").trim();
+      if (chunk.length > 30) paras.push(chunk);
+    }
+  }
+  return paras.slice(0, 200);
+}
+
 function extractArticleBody(html: string): {
   bodyHtml: string;
   title?: string;
@@ -5170,6 +5200,16 @@ function extractArticleBody(html: string): {
     if (len > bestLen) { best = inner; bestLen = len; }
   }
   if (bestLen > 250) return { bodyHtml: best, title };
+
+  // 2b. Text not in <p> tags (div-based CMSes): biggest non-author
+  //     <article> by raw size, as before.
+  let rawBest = "";
+  for (const m of html.matchAll(/<article\b[^>]*>/gi)) {
+    if (NOT_BODY_RE.test(m[0])) continue;
+    const inner = balancedInner(html, m.index ?? 0, "article");
+    if (inner.length > rawBest.length) rawBest = inner;
+  }
+  if (rawBest.length > 500) return { bodyHtml: rawBest, title };
 
   // 3. <main>
   const mainM = /<main\b[^>]*>/i.exec(html);
@@ -5351,9 +5391,21 @@ async function extractArticle(url: string): Promise<ArticleResult> {
     const { bodyHtml, title } = extractArticleBody(html);
     let paragraphs = htmlToParagraphs(bodyHtml);
     let contentBlocks = htmlToContentBlocks(bodyHtml);
-    if (paragraphs.length === 0) {
-      paragraphs = htmlToParagraphs(html);
-      if (contentBlocks.length === 0) contentBlocks = htmlToContentBlocks(html);
+    // Pick the source with the most real story text: scraped body vs the
+    // publisher's embedded JSON-LD articleBody. JSON-LD wins near-ties — it
+    // carries no bios, captions or related links.
+    const textLen = (ps: string[]) => ps.reduce((n, t) => n + t.length, 0);
+    const ld = jsonLdArticleParagraphs(html);
+    if (ld.length > 0 && textLen(ld) >= textLen(paragraphs) * 0.8) {
+      paragraphs = ld;
+      contentBlocks = ld.map((text) => ({ type: "p" as const, text }));
+    }
+    if (textLen(paragraphs) < 300) {
+      const whole = htmlToParagraphs(html);
+      if (textLen(whole) > textLen(paragraphs)) {
+        paragraphs = whole;
+        if (contentBlocks.length === 0) contentBlocks = htmlToContentBlocks(html);
+      }
     }
     if (paragraphs.length > 0 || i === FETCH_USER_AGENTS.length - 1) {
       if (paragraphs.length === 0) {

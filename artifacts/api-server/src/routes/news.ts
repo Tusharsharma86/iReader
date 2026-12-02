@@ -946,16 +946,20 @@ const PRICE_RE = /(?:[$£€₹]|rs\.?\s?)\d[\d,.]*(?!\s*(?:k\b|m\b|b\b|bn|mn|mi
 const BUSINESS_DEAL_RE = /\b(?:trade|licensing|acquisition|merger|takeover|buyout|funding|investment|nuclear|peace|ceasefire|cloud|chip|supply|content|partnership|multi.?billion|\$\d+(?:\.\d+)?\s*(?:b|bn|billion|m|mn|million))\s+deal\b|\bdeal\s+(?:with|to (?:acquire|buy|merge|supply|build)|talks|worth|valued)\b|\bsigns?\s+(?:a\s+)?deal\b/i;
 
 // ----- Tech-tab only: business-deal / pricing / review noise -----
-// Tech tab is for product + technology news. Corporate deals, sale-event
-// coverage, price changes and reviews are dropped there (they stay in
+// Tech tab is for product + technology news. Non-tech corporate deals,
+// sale-event coverage, price changes and reviews are dropped there (they stay in
 // Business / Markets / World). IPO news is kept on request.
 const TECH_KEEP_RE = /\bipos?\b|\binitial public offering\b|\bgo(?:es|ing)? public\b|\bfiles? (?:for|to go) public\b|\bpublic listing\b|\b(?:market|stock market|dalal street|nasdaq|nyse|nse|bse) debut\b|\blists? on (?:the )?(?:nasdaq|nyse|nse|bse)\b/i;
-const TECH_NOISE_RE = new RegExp([
-  // Business deals, M&A
+// Deals / M&A: dropped unless a tech or AI company is involved.
+const TECH_DEAL_RE = new RegExp([
   String.raw`\bdeals?\b`,
   String.raw`\b(?:acquir(?:e|es|ed|ing)|acquisitions?|mergers?|merg(?:e|es|ed|ing)|takeovers?|buyouts?)\b`,
   String.raw`\b(?:buys?|bought|buying|sells?|sold|selling)\s+(?:a\s+)?(?:\d+%\s+)?(?:stake|startup|company|firm|rival|unit|division|business)\b`,
   String.raw`\bstake in\b`,
+].join("|"), "i");
+// Tech / AI company or sector named in the headline.
+const TECH_COMPANY_RE = /\b(?:ai|a\.i\.|artificial intelligence|agi|llm|openai|anthropic|claude|chatgpt|gemini|deepmind|xai|grok|mistral|cohere|perplexity|hugging ?face|scale ai|databricks|snowflake|nvidia|amd|intel|arm|qualcomm|broadcom|tsmc|asml|micron|sk hynix|samsung|apple|google|alphabet|microsoft|meta|amazon|aws|azure|oracle|ibm|salesforce|adobe|cisco|dell|hp|lenovo|sony|tesla|spacex|starlink|x corp|twitter|tiktok|bytedance|alibaba|tencent|baidu|huawei|xiaomi|softbank|ampere|netflix|spotify|uber|airbnb|shopify|stripe|palantir|coreweave|cerebras|groq|figma|canva|zoom|slack|atlassian|github|reddit|snap|pinterest|discord|infosys|tcs|wipro|hcl|tech mahindra|reliance jio|jio|airtel|paytm|zomato|swiggy|zepto|flipkart|ola|startups?|chipmakers?|semiconductors?|software|cloud|data cent(?:er|re)s?|robotics?|cybersecurity|saas|tech(?:nology)? (?:giant|firm|company|companies))\b/i;
+const TECH_NOISE_RE = new RegExp([
   // Shopping events (any angle)
   String.raw`\b(?:black friday|cyber monday|cyber week|prime (?:big )?(?:deal )?days?|big billion days|great indian festival|boxing day|singles'? day|holiday (?:sales?|shopping)|festive sale)\b`,
   // Price changes / pricing
@@ -970,7 +974,8 @@ const TECH_NOISE_RE = new RegExp([
 function isTechNoise(article: NewsDataArticle): boolean {
   const title = article.title ?? "";
   if (TECH_KEEP_RE.test(title)) return false;
-  return TECH_NOISE_RE.test(title);
+  if (TECH_NOISE_RE.test(title)) return true;
+  return TECH_DEAL_RE.test(title) && !TECH_COMPANY_RE.test(title);
 }
 
 function isCommerceArticle(article: NewsDataArticle): boolean {

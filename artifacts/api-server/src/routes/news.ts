@@ -5135,28 +5135,49 @@ function extractArticleBody(html: string): {
     /<title>([^<]+)<\/title>/i.exec(html);
   const title = titleMatch?.[1] ? decodeArticleEntities(titleMatch[1]).trim() : undefined;
 
-  // Prefer <article>...</article>
-  const articleMatches = [...html.matchAll(/<article\b[^>]*>/gi)];
-  if (articleMatches.length > 0) {
-    // Pick the largest article block.
-    const biggest = articleMatches
-      .map((m) => balancedInner(html, m.index ?? 0, "article"))
-      .reduce((a, b) => (b.length > a.length ? b : a), "");
-    if (biggest.length > 500) return { bodyHtml: biggest, title };
-  }
+  // Score candidates by real paragraph text, not raw HTML size — an author
+  // card or related-links <article> can outweigh the story in markup.
+  const pText = (h: string) =>
+    [...h.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)]
+      .map((m) => (m[1] ?? "").replace(/<[^>]+>/g, "").trim())
+      .filter((t) => t.length > 40)
+      .join(" ").length;
+  const NOT_BODY_RE = /(?:class|id)=["'][^"']*(?:author|byline|bio\b|profile|related|recommend|newsletter|comment|sidebar|footer|promo|trending)[^"']*["']/i;
 
-  // Look for common article body containers (itemprop, role, class hints).
-  const containerPatterns: Array<[RegExp, string]> = [
-    [/<div[^>]+itemprop=["']articleBody["'][^>]*>/i, "div"],
-    [/<div[^>]+(?:class|id)=["'][^"']*(?:article-body|articleBody|post-body|entry-content|c-entry-content|story-body|prose|article__body)[^"']*["'][^>]*>/i, "div"],
-    [/<main\b[^>]*>/i, "main"],
+  // 1. Explicit story-body containers (incl. Indian publishers: HT, NDTV,
+  //    Indian Express, The Hindu, Mint, ET, News18).
+  const containerPatterns: RegExp[] = [
+    /<(div|section)[^>]+itemprop=["']articleBody["'][^>]*>/gi,
+    /<(div|section)[^>]+(?:class|id)=["'][^"']*(?:article-body|articleBody|article_body|post-body|entry-content|c-entry-content|story-body|storyBody|storyDetails?|story-details|story_details|story-element|detail-body|full-details|articlebodycontent|ins_storybody|sp-cn|paywall|content-body|article__body|article-content|artText|Normal)[^"']*["'][^>]*>/gi,
   ];
-  for (const [re, tag] of containerPatterns) {
-    const m = re.exec(html);
-    if (!m) continue;
-    const inner = balancedInner(html, m.index, tag);
+  let best = "";
+  let bestLen = 0;
+  for (const re of containerPatterns) {
+    for (const m of html.matchAll(re)) {
+      if (NOT_BODY_RE.test(m[0])) continue;
+      const inner = balancedInner(html, m.index ?? 0, (m[1] ?? "div").toLowerCase());
+      const len = pText(inner);
+      if (len > bestLen) { best = inner; bestLen = len; }
+    }
+  }
+  if (bestLen > 250) return { bodyHtml: best, title };
+
+  // 2. <article> blocks — skip author/related cards, take most paragraph text.
+  for (const m of html.matchAll(/<article\b[^>]*>/gi)) {
+    if (NOT_BODY_RE.test(m[0])) continue;
+    const inner = balancedInner(html, m.index ?? 0, "article");
+    const len = pText(inner);
+    if (len > bestLen) { best = inner; bestLen = len; }
+  }
+  if (bestLen > 250) return { bodyHtml: best, title };
+
+  // 3. <main>
+  const mainM = /<main\b[^>]*>/i.exec(html);
+  if (mainM) {
+    const inner = balancedInner(html, mainM.index, "main");
     if (inner.length > 500) return { bodyHtml: inner, title };
   }
+  if (best.length > 500) return { bodyHtml: best, title };
 
   // Fallback: <body>
   const bodyMatch = /<body[^>]*>([\s\S]*?)<\/body>/i.exec(html);

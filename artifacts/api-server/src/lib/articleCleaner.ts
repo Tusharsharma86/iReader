@@ -76,7 +76,8 @@ function findJunkStopIndex(paragraphs: string[]): number {
 // bios, podcast "how to subscribe" blocks, app-download and follow-us
 // prompts, syndication notices. Unambiguous — never real reporting.
 const READER_JUNK_PATTERNS: RegExp[] = [
-  /^[A-Z][\w.'’-]+(?:\s+[A-Z][\w.'’-]+){1,3}\s+is\s+(?:a|an|the)\s+(?:[a-z]+\s+){0,3}(?:reporter|writer|editor|correspondent|journalist|columnist|contributor|producer|analyst|host)\b/,
+  // "<Name> is a [Senior Content] Producer/reporter/… at|for|with …"
+  /^[A-Z][\w.'’-]+(?:\s+[A-Z][\w.'’-]+){1,3}\s+(?:is|was|has been)\s+(?:a|an|the)\s+(?:[A-Za-z-]+\s+){0,4}(?:[Rr]eporter|[Ww]riter|[Ee]ditor|[Cc]orrespondent|[Jj]ournalist|[Cc]olumnist|[Cc]ontributor|[Pp]roducer|[Aa]nalyst|[Hh]ost|[Ss]trategist|[Ee]ditor-in-[Cc]hief|[Aa]nchor|[Ss]ub-?[Ee]ditor|[Cc]opy [Ee]ditor)s?\b/,
   /\bjoined\s+(?:The\s+Verge|WIRED|Wired|Ars\s+Technica|TechCrunch|Engadget|the\s+publication)\s+in\s+(?:19|20)\d{2}\b/i,
   /\bif you(?:'|’)re on an iphone or ipad\b|\bopen the app called podcasts\b|\bsubscribe for free to get every episode\b|\bwherever you (?:get|listen to) (?:your )?podcasts\b|\blisten to this week(?:'|’)s podcast\b/i,
   /\byou can (?:also )?follow\b.{0,120}\bon\s+(?:bluesky|twitter|x|threads|instagram|mastodon|linkedin)\b/i,
@@ -94,8 +95,20 @@ const READER_JUNK_PATTERNS: RegExp[] = [
   /^\s*(?:live\s+updates?\s+(?:from|on)|related|see also|also watch|must read)\s*[:\-–]?\s/i,
 ];
 
+// Softer author-bio tells (experience brag, beat list, hobbies, interests,
+// "featured in"). One alone could be real reporting — two means a bio card.
+const BIO_TELLS: RegExp[] = [
+  /\b(?:with|has|brings)\s+(?:over\s+|more than\s+|nearly\s+)?(?:\w+|\d+\+?)\s+years?\s+of\s+(?:industry\s+|journalism\s+|newsroom\s+|reporting\s+|editorial\s+)?experience\b/i,
+  /\bwhen (?:she|he|they)(?:'s| is| are)? not (?:reading|writing|reporting|working)\b|\bwhen not (?:reading|writing|reporting|working),\b/i,
+  /^\s*(?:fields|areas) of interest\s*:/i,
+  /\b(?:she|he|they) (?:primarily |mainly |also )?(?:covers?|writes about|reports on)\b.{0,80}\b(?:news|beat|politics|business|technology|sports|stories)\b/i,
+  /\bher work (?:is|has been) featured in\b|\bhis work (?:is|has been) featured in\b/i,
+];
+
 function isReaderJunk(p: string): boolean {
-  return READER_JUNK_PATTERNS.some((re) => re.test(p.trim()));
+  const t = p.trim();
+  if (READER_JUNK_PATTERNS.some((re) => re.test(t))) return true;
+  return BIO_TELLS.filter((re) => re.test(t)).length >= 2;
 }
 
 // Footer chrome usually starts one block and everything after it is more
@@ -431,7 +444,8 @@ export function cleanArticleParagraphs(
     seenParas.add(key);
     return true;
   });
-  if (truncatedParagraphs.length === 0) truncatedParagraphs.push(...junkCut);
+  // All junk (e.g. page gave us only the author card): return nothing so
+  // the reader shows its summary + "Read Full Article" instead of a bio.
 
   const originalParagraphs = [...truncatedParagraphs];
 

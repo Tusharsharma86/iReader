@@ -715,6 +715,29 @@ function ttlFor(_topic: string): number {
   return DEFAULT_CACHE_TTL_MS;
 }
 
+// ----- Memory hygiene for long-lived caches -----
+// V8 stores a substring as a pointer into its parent string. A 60-character
+// og:title or <img src> cut out of a 1-2 MB article page therefore keeps the
+// WHOLE page alive for as long as the substring is referenced. Anything that
+// goes into a long-lived cache must be copied out first; a JSON round-trip
+// produces fresh, standalone strings. Cheap for the small values we cache.
+function detachStrings<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+// Drop expired entries, then the oldest (Map keeps insertion order) until the
+// map is back under `max`. Used by the periodic sweep at the bottom of the file
+// for caches whose keys (article URLs, cluster signatures) never repeat.
+function pruneCache<V>(map: Map<string, V>, max: number, isExpired: (v: V) => boolean): void {
+  for (const [k, v] of map) if (isExpired(v)) map.delete(k);
+  let excess = map.size - max;
+  if (excess <= 0) return;
+  for (const k of map.keys()) {
+    if (excess-- <= 0) break;
+    map.delete(k);
+  }
+}
+
 // ----- Persistent disk cache -----
 function safeWriteJson(path: string, payload: unknown): void {
   try {
@@ -1511,6 +1534,7 @@ async function fetchCategoryRss(
 const ogImageCache = new Map<string, { url: string | null; ts: number }>();
 const OG_CACHE_TTL_MS = 90 * 60 * 1000;
 const OG_NULL_CACHE_TTL_MS = 5 * 60 * 1000; // retry failed lookups after 5 min
+const OG_CACHE_MAX_ENTRIES = 2000;
 
 async function getOgImageCached(articleUrl: string): Promise<string | null> {
   const cached = ogImageCache.get(articleUrl);
@@ -1518,7 +1542,9 @@ async function getOgImageCached(articleUrl: string): Promise<string | null> {
     const ttl = cached.url ? OG_CACHE_TTL_MS : OG_NULL_CACHE_TTL_MS;
     if (Date.now() - cached.ts < ttl) return cached.url;
   }
-  const url = await fetchOgImage(articleUrl);
+  // fetchOgImage's result is a slice of the ~96 KB page head it read; copy it
+  // so the cache entry doesn't pin that buffer.
+  const url = detachStrings(await fetchOgImage(articleUrl));
   ogImageCache.set(articleUrl, { url, ts: Date.now() });
   return url;
 }
@@ -4952,6 +4978,19 @@ const ARTICLE_DISK_CACHE_PATH = "/tmp/particle-news-article-cache.json";
 const inflightArticle = new Map<string, Promise<ArticleResult>>();
 
 
+// Serialising up to 300 full articles is a multi-MB JSON.stringify. Doing it on
+// every fetch meant a reader prefetching 80 articles ran it 80 times in a few
+// minutes, and each spike grew the heap. Coalesce to one write per 30 s.
+let articlePersistTimer: ReturnType<typeof setTimeout> | null = null;
+function schedulePersistArticleCache(): void {
+  if (articlePersistTimer) return;
+  articlePersistTimer = setTimeout(() => {
+    articlePersistTimer = null;
+    persistArticleCache();
+  }, 30_000);
+  articlePersistTimer.unref();
+}
+
 function persistArticleCache(): void {
   const snapshot: Record<string, { at: number; data: ArticleResult }> = {};
   for (const [url, entry] of articleCache.entries()) {
@@ -5464,10 +5503,12 @@ async function getOrFetchArticle(url: string): Promise<ArticleResult> {
         } catch (_) {
           // cleaning failed — serve raw
         }
+        // title and image src/alt are slices of the fetched page HTML; without
+        // this copy each cached article kept its whole source page in memory.
+        data = detachStrings(data);
         articleCache.set(url, { at: Date.now(), data });
         trimArticleCacheIfNeeded();
-        // Persist asynchronously; ignore errors.
-        Promise.resolve().then(() => persistArticleCache());
+        schedulePersistArticleCache();
       } else {
         // Drop any prior empty entry so the next request retries cleanly.
         articleCache.delete(url);
@@ -6680,5 +6721,20 @@ router.get("/notif-history", (req, res) => {
     .filter((e) => e.firedAt > since);
   res.json({ entries });
 });
+
+// ── Periodic sweep of caches keyed by ever-new ids ───────────────────────────
+// These entries had TTLs checked on read but were never deleted, so every
+// article URL / cluster signature / question ever seen stayed in memory.
+const CACHE_SWEEP_MS = 10 * 60 * 1000;
+setInterval(() => {
+  const now = Date.now();
+  pruneCache(ogImageCache, OG_CACHE_MAX_ENTRIES, (v) => now - v.ts >= (v.url ? OG_CACHE_TTL_MS : OG_NULL_CACHE_TTL_MS));
+  pruneCache(clusterEnrichCache, 3000, (v) => now - v.at >= ENRICH_TTL_MS);
+  pruneCache(clusterEnrichUrlIndex, 12000, (sig) => !clusterEnrichCache.has(sig));
+  pruneCache(articleSummaryCache, 3000, (v) => now - v.at >= ENRICH_TTL_MS);
+  pruneCache(aiSummaryCache, 1500, (v) => now - v.at >= AI_SUMMARY_TTL_MS);
+  pruneCache(deepDiveCache, 300, (v) => now - v.at >= DEEPDIVE_TTL_MS);
+  pruneCache(askCache, 1000, (v) => now - v.at >= ASK_TTL_MS);
+}, CACHE_SWEEP_MS).unref();
 
 export default router;

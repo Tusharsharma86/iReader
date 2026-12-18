@@ -2482,14 +2482,24 @@ async function buildMixedFeed(articles: NewsDataArticle[], groups: number[][], t
   type ClusterInfo = { ga: NewsDataArticle[]; score: number; hoursOld: number };
   const clusterInfos: ClusterInfo[] = [];
   for (const group of groups) {
-    const ga = group.map(i => articles[i]!).filter(Boolean);
+    const gaAll = group.map(i => articles[i]!).filter(Boolean);
+    if (gaAll.length === 0) continue;
+    // Clustering matches by subject, so an event cluster could carry reports
+    // weeks older than its lead (Dec 18: Breaking "Nvidia" held Nov 12/19
+    // items). Keep members within 72h of the cluster's newest report.
+    const MEMBER_SPREAD_MS = 72 * 3_600_000;
+    const newestAll = Math.max(...gaAll.map(a => a.pubDate ? Date.parse(a.pubDate) : 0));
+    const ga = gaAll.filter(a => {
+      const ms = a.pubDate ? Date.parse(a.pubDate) : 0;
+      return ms > 0 && newestAll - ms <= MEMBER_SPREAD_MS;
+    });
     if (ga.length === 0) continue;
     const newest = Math.max(...ga.map(a => a.pubDate ? Date.parse(a.pubDate) : 0));
     const hoursOld = Math.max(0, (now - newest) / 3_600_000);
     // Hard age cap on event clusters: a cluster whose newest article is >24h
     // old is stale and shouldn't surface (was showing 41h Shivakumar cluster).
-    if (hoursOld > 24 && group.length >= 3) continue;
-    if (group.length >= 3) {
+    if (hoursOld > 24 && ga.length >= 3) continue;
+    if (ga.length >= 3) {
       const recentCount = ga.filter(a => {
         const ms = a.pubDate ? Date.parse(a.pubDate) : 0;
         return now - ms < 3 * 3_600_000;
@@ -2865,11 +2875,8 @@ function detectTrending(stories: StoryCard[]): StoryCard[] {
   });
 }
 
-const EIGHT_HOURS_MS = 8 * 60 * 60 * 1000;
 
 async function buildBreakingFeed(): Promise<FeedItem[]> {
-  const cutoff = Date.now() - EIGHT_HOURS_MS;
-
   // All sources: tech + all topic-specific feeds, deduped by id
   const seen = new Set<string>();
   const uniqueSources: RssSource[] = [];
@@ -2907,7 +2914,15 @@ async function buildBreakingFeed(): Promise<FeedItem[]> {
 
   // Require real breaking signal — freshness alone (max 8pts) cannot clear this bar.
   // Articles need a BREAKING_HIGHPRIORITY_RE match (+20) to pass.
-  const recent = scored.filter(({ score }) => score >= 15).map(({ a }) => a);
+  // An 8h cutoff was computed here but never applied, so a keyword hit (+20) let
+  // days- or weeks-old stories into Breaking. Hard cap: 24h, undated out.
+  const BREAKING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  const recent = scored
+    .filter(({ a, score }) => {
+      const ms = a.pubDate ? Date.parse(a.pubDate) : 0;
+      return score >= 15 && ms > 0 && Date.now() - ms <= BREAKING_MAX_AGE_MS;
+    })
+    .map(({ a }) => a);
 
   const recentDeduped = capBySource(recent, 999);
   await enrichMissingImages(recentDeduped);

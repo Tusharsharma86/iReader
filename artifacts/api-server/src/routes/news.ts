@@ -4962,6 +4962,7 @@ const aiPointsQueued = new Set<string>();
 const aiPointsFailedAt = new Map<string, number>();
 let aiPointsRunning = false;
 let aiPoints429Streak = 0;
+let aiPointsPausedUntil = 0;
 const aiPointsStats = { generated: 0, failed: 0, rateLimited: 0, lastFailure: "", lastError: "", lastOkAt: 0, dbLoaded: 0, dbErrors: 0 };
 
 function aiPointsCardUrl(c: StoryCard): string {
@@ -4978,8 +4979,6 @@ function aiPointsArticleKey(c: StoryCard): string {
   return "a:" + cardSignature(c);
 }
 
-// Same units the app shows: event clusters as one story, theme collections
-// split back into their single stories, singles as themselves. Feed order.
 // The app splits theme rails into single cards and orders every card by
 // importance x decay, so the stories it shows first are not the feed's first
 // units. Rank the same way before taking the top of each tab.
@@ -4997,6 +4996,8 @@ function aiPointsRankUnits(units: AiPointsUnit[]): AiPointsUnit[] {
     .map((x) => x.u);
 }
 
+// Same units the app shows: event clusters as one story, theme collections
+// split back into their single stories, singles as themselves. Feed order.
 function aiPointsUnits(feed: FeedItem[]): AiPointsUnit[] {
   const out: AiPointsUnit[] = [];
   for (const it of feed) {
@@ -5193,8 +5194,9 @@ async function aiPointsRun(): Promise<void> {
   try {
     while (aiPointsQueue.length > 0) {
       // Mistral paused (429 / key problem): wait it out instead of burning jobs.
-      if (Date.now() < mistralPausedUntil) {
-        await sleep(Math.min(60_000, mistralPausedUntil - Date.now() + 500));
+      const pausedUntil = Math.max(mistralPausedUntil, aiPointsPausedUntil);
+      if (Date.now() < pausedUntil) {
+        await sleep(Math.min(60_000, pausedUntil - Date.now() + 500));
         continue;
       }
       const job = aiPointsQueue.shift()!;
@@ -5222,7 +5224,8 @@ async function aiPointsRun(): Promise<void> {
           // the free tier's window can reset instead of each retry using it.
           aiPoints429Streak = Math.min(aiPoints429Streak + 1, 5);
           const wait = Math.min(300_000, 20_000 * 2 ** (aiPoints429Streak - 1));
-          if (mistralPausedUntil < Date.now() + wait) mistralPausedUntil = Date.now() + wait;
+          // Only the points worker waits; clustering keeps its own 20s pause.
+          aiPointsPausedUntil = Date.now() + wait;
           aiPointsQueue.unshift(job);
           continue;
         }

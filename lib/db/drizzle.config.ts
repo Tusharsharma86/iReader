@@ -8,6 +8,9 @@ if (!process.env.DATABASE_URL) {
 export default defineConfig({
   schema: path.join(__dirname, "./src/schema/index.ts"),
   dialect: "postgresql",
+  // The database is shared with other apps (e.g. fintraq_docs). Limit
+  // drizzle-kit to this server's tables so push can never drop theirs.
+  tablesFilter: ["push_tokens", "notification_prefs"],
   dbCredentials: {
     url: process.env.DATABASE_URL,
   },

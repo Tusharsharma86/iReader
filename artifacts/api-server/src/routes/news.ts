@@ -4942,7 +4942,9 @@ const AI_POINTS_REGEN_GROWTH = 3;        // new reports before a cluster is redo
 const AI_POINTS_REGEN_MIN_AGE_MS = 2 * 3_600_000;
 const AI_POINTS_FAIL_BACKOFF_MS = 30 * 60_000;
 const AI_POINTS_QUEUE_MAX = 250;
-const AI_POINTS_SPACING_MS = 1500;
+// Mistral's free tier also caps requests per second across the whole key,
+// and feed clustering uses the same key, so leave clear gaps.
+const AI_POINTS_SPACING_MS = 2500;
 
 type AiPointsEntry = { points: string[]; n: number; at: number };
 type AiPointsJob = {
@@ -4959,7 +4961,7 @@ const aiPointsQueue: AiPointsJob[] = [];
 const aiPointsQueued = new Set<string>();
 const aiPointsFailedAt = new Map<string, number>();
 let aiPointsRunning = false;
-const aiPointsStats = { generated: 0, failed: 0, lastError: "", lastOkAt: 0, dbLoaded: 0, dbErrors: 0 };
+const aiPointsStats = { generated: 0, failed: 0, rateLimited: 0, lastError: "", lastOkAt: 0, dbLoaded: 0, dbErrors: 0 };
 
 function aiPointsCardUrl(c: StoryCard): string {
   return canonicalizeUrl(c.sources?.[0]?.url ?? "");
@@ -5189,11 +5191,20 @@ async function aiPointsRun(): Promise<void> {
         aiPointsStats.lastOkAt = Date.now();
         void aiPointsSave(job.key, entry, job.headline);
       } catch (err) {
+        const msg = (err instanceof Error ? err.message : String(err)).slice(0, 200);
+        aiPointsStats.lastError = msg;
+        // Rate limit or busy provider is not the story's fault: put it back
+        // at the front and wait for the pause (callMistral sets it on 429).
+        if (/Mistral 429|mistral-paused|mistral-busy|rate.?limit/i.test(msg)) {
+          aiPointsStats.rateLimited++;
+          if (Date.now() >= mistralPausedUntil) mistralPausedUntil = Date.now() + 20_000;
+          aiPointsQueue.unshift(job);
+          continue;
+        }
         aiPointsStats.failed++;
-        aiPointsStats.lastError = (err instanceof Error ? err.message : String(err)).slice(0, 200);
         aiPointsFailedAt.set(job.key, Date.now());
       } finally {
-        aiPointsQueued.delete(job.key);
+        if (!aiPointsQueue.includes(job)) aiPointsQueued.delete(job.key);
       }
       pruneCache(aiPointsStore, AI_POINTS_MAX_ENTRIES, (v) => Date.now() - v.at > AI_POINTS_TTL_MS);
       pruneCache(aiPointsFailedAt, 500, (t) => Date.now() - t > AI_POINTS_FAIL_BACKOFF_MS);
@@ -5233,6 +5244,7 @@ router.get("/ai-points/status", (_req, res) => {
     running: aiPointsRunning,
     generated: aiPointsStats.generated,
     failed: aiPointsStats.failed,
+    rateLimited: aiPointsStats.rateLimited,
     lastOkAt: aiPointsStats.lastOkAt ? new Date(aiPointsStats.lastOkAt).toISOString() : null,
     lastError: aiPointsStats.lastError || null,
     dbLoaded: aiPointsStats.dbLoaded,

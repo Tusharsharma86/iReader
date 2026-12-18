@@ -10,7 +10,7 @@ export default defineConfig({
   dialect: "postgresql",
   // The database is shared with other apps (e.g. fintraq_docs). Limit
   // drizzle-kit to this server's tables so push can never drop theirs.
-  tablesFilter: ["push_tokens", "notification_prefs"],
+  tablesFilter: ["push_tokens", "notification_prefs", "ireader_ai_points"],
   dbCredentials: {
     url: process.env.DATABASE_URL,
   },

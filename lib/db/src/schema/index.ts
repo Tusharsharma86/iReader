@@ -1,4 +1,5 @@
 export * from "./push";
+export * from "./aiPoints";
 
 // Export your models here. Add one export per file
 // export * from "./posts";

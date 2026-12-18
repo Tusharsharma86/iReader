@@ -672,6 +672,7 @@ type StoryCard = {
   isTrending?: boolean;
   isBreaking?: boolean;
   isDeveloping?: boolean;
+  aiPoints?: string[];
 };
 
 // ── Mixed-feed types ─────────────────────────────────────────────────────────
@@ -681,6 +682,7 @@ type FeedCluster = {
   topicSummary: string;
   articles: StoryCard[];
   collection?: boolean; // true = theme collection (different stories, same subject), not a same-event cluster
+  aiPoints?: string[]; // AI Feed only (/feed?points=1)
 };
 type FeedArticle = StoryCard & { type: "article" };
 type FeedItem = FeedCluster | FeedArticle;
@@ -3208,6 +3210,7 @@ function refreshInBackground(
         const previousFps = new Set(repCards.map(clusterFingerprint));
         cache.set(topic, { at: Date.now(), data: feed });
         persistFeedCache();
+        aiPointsQueueFeed(topic, feed);
         // eslint-disable-next-line no-console
         console.log(
           `[prewarm] ${topic} refreshed in ${Date.now() - started}ms (${feed.length} items, ${freshPubs} publishers${isDegraded ? " — DEGRADED but accepted (no prior cache)" : ""})`,
@@ -4923,6 +4926,321 @@ router.get("/briefing", async (req, res) => {
   }
 });
 
+// ── AI Feed: five AI points per story, made ahead of time ──────────────────
+// The native AI Feed shows big cards with five AI points under each. Points
+// are generated here in the background for the top stories of every tab and
+// kept (memory + the ireader_ai_points table), so the app gets them inside
+// the normal feed response (/feed?points=1) and never waits on a model.
+// Cost control: Mistral only (its free bulk tier), one call per story, one
+// call at a time; a story is generated once and only regenerated when its
+// cluster grows by several reports. Groq stays reserved for readers.
+const AI_POINTS_TOPICS = ["breaking", "technology", "india-politics", "geopolitics", "markets", "business"];
+const AI_POINTS_PER_TOPIC = 30;          // top stories per tab that get points
+const AI_POINTS_MAX_ENTRIES = 800;       // in-memory cap (~1 KB each)
+const AI_POINTS_TTL_MS = 4 * 24 * 3_600_000;
+const AI_POINTS_REGEN_GROWTH = 3;        // new reports before a cluster is redone
+const AI_POINTS_REGEN_MIN_AGE_MS = 2 * 3_600_000;
+const AI_POINTS_FAIL_BACKOFF_MS = 30 * 60_000;
+const AI_POINTS_QUEUE_MAX = 250;
+const AI_POINTS_SPACING_MS = 1500;
+
+type AiPointsEntry = { points: string[]; n: number; at: number };
+type AiPointsJob = {
+  key: string;
+  headline: string;
+  urls: string[];                         // lead first; fallbacks after
+  reports: { source: string; headline: string; summary: string }[];
+  n: number;
+};
+type AiPointsUnit = { key: string; cards: StoryCard[]; headline: string };
+
+const aiPointsStore = new Map<string, AiPointsEntry>();
+const aiPointsQueue: AiPointsJob[] = [];
+const aiPointsQueued = new Set<string>();
+const aiPointsFailedAt = new Map<string, number>();
+let aiPointsRunning = false;
+const aiPointsStats = { generated: 0, failed: 0, lastError: "", lastOkAt: 0, dbLoaded: 0, dbErrors: 0 };
+
+function aiPointsCardUrl(c: StoryCard): string {
+  return canonicalizeUrl(c.sources?.[0]?.url ?? "");
+}
+function aiPointsClusterKey(cards: StoryCard[]): string {
+  // Anchor on the cluster's oldest report: stays the same while newer
+  // reports join, so the points are not redone on every refresh.
+  const oldest = cards.slice().sort((a, b) => (Date.parse(a.publishedAt) || 0) - (Date.parse(b.publishedAt) || 0))[0];
+  const anchor = (oldest && aiPointsCardUrl(oldest)) || oldest?.headline || "";
+  return "c:" + createHash("md5").update(anchor).digest("hex");
+}
+function aiPointsArticleKey(c: StoryCard): string {
+  return "a:" + cardSignature(c);
+}
+
+// Same units the app shows: event clusters as one story, theme collections
+// split back into their single stories, singles as themselves. Feed order.
+function aiPointsUnits(feed: FeedItem[]): AiPointsUnit[] {
+  const out: AiPointsUnit[] = [];
+  for (const it of feed) {
+    if (it.type === "cluster") {
+      if (!it.articles?.length) continue;
+      if (it.collection) {
+        for (const c of it.articles) out.push({ key: aiPointsArticleKey(c), cards: [c], headline: c.headline });
+      } else {
+        out.push({ key: aiPointsClusterKey(it.articles), cards: it.articles, headline: it.topicTitle || it.articles[0]!.headline });
+      }
+    } else {
+      out.push({ key: aiPointsArticleKey(it), cards: [it], headline: it.headline });
+    }
+  }
+  return out;
+}
+
+function aiPointsFor(key: string): string[] | null {
+  const e = aiPointsStore.get(key);
+  if (!e || Date.now() - e.at > AI_POINTS_TTL_MS) return null;
+  return e.points;
+}
+
+// Copy of the feed with `aiPoints` on every story that has them. The cached
+// feed itself is never mutated (the main feed does not carry points).
+function attachAiPoints(feed: FeedItem[]): FeedItem[] {
+  return feed.map((it) => {
+    if (it.type === "cluster") {
+      if (it.collection) {
+        let changed = false;
+        const articles = it.articles.map((c) => {
+          const p = aiPointsFor(aiPointsArticleKey(c));
+          if (!p) return c;
+          changed = true;
+          return { ...c, aiPoints: p };
+        });
+        return changed ? { ...it, articles } : it;
+      }
+      const p = aiPointsFor(aiPointsClusterKey(it.articles));
+      return p ? { ...it, aiPoints: p } : it;
+    }
+    const p = aiPointsFor(aiPointsArticleKey(it));
+    return p ? { ...it, aiPoints: p } : it;
+  }) as FeedItem[];
+}
+
+function aiPointsNeeds(unit: AiPointsUnit): boolean {
+  if (aiPointsQueued.has(unit.key)) return false;
+  const failed = aiPointsFailedAt.get(unit.key);
+  if (failed && Date.now() - failed < AI_POINTS_FAIL_BACKOFF_MS) return false;
+  const e = aiPointsStore.get(unit.key);
+  if (!e || Date.now() - e.at > AI_POINTS_TTL_MS) return true;
+  return unit.cards.length >= e.n + AI_POINTS_REGEN_GROWTH && Date.now() - e.at > AI_POINTS_REGEN_MIN_AGE_MS;
+}
+
+// Queue the top stories of one tab. `front` puts them ahead of other tabs'
+// work (a reader just opened this tab).
+function aiPointsQueueFeed(topic: string, feed: FeedItem[], front = false): number {
+  if (!hasBulkProvider()) return 0;
+  if (!AI_POINTS_TOPICS.includes(topic) || !Array.isArray(feed)) return 0;
+  const jobs: AiPointsJob[] = [];
+  for (const unit of aiPointsUnits(feed).slice(0, AI_POINTS_PER_TOPIC)) {
+    if (!aiPointsNeeds(unit)) continue;
+    // Copy strings out of the cached feed (detach) so a job never pins it.
+    jobs.push(detachStrings({
+      key: unit.key,
+      headline: unit.headline,
+      urls: unit.cards.map((c) => c.sources?.[0]?.url ?? "").filter(Boolean).slice(0, 3),
+      reports: unit.cards.slice(0, 8).map((c) => ({
+        source: c.sources?.[0]?.name ?? "",
+        headline: c.headline ?? "",
+        summary: stripUrlJunk(stripHtml(c.summary ?? "")).slice(0, 400),
+      })),
+      n: unit.cards.length,
+    }));
+  }
+  if (jobs.length === 0) return 0;
+  for (const j of jobs) aiPointsQueued.add(j.key);
+  if (front) aiPointsQueue.unshift(...jobs);
+  else aiPointsQueue.push(...jobs);
+  // Oldest work is dropped first when a backlog builds up.
+  while (aiPointsQueue.length > AI_POINTS_QUEUE_MAX) {
+    const dropped = aiPointsQueue.pop();
+    if (dropped) aiPointsQueued.delete(dropped.key);
+  }
+  void aiPointsRun();
+  return jobs.length;
+}
+
+function aiPointsParse(raw: string): string[] {
+  let list: unknown[] = [];
+  const m = raw.match(/\{[\s\S]*\}/);
+  if (m) {
+    try {
+      const j = JSON.parse(m[0]) as { points?: unknown };
+      if (Array.isArray(j.points)) list = j.points;
+    } catch { /* fall back to lines */ }
+  }
+  if (list.length === 0) {
+    list = raw.split(/\n+/).filter((l) => /^\s*(?:[-•*]|\d+[.)])\s+/.test(l));
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const v of list) {
+    let s = String(v ?? "")
+      .replace(/^\s*(?:[-•*]|\d+[.)])\s+/, "")
+      .replace(/\*\*/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (s.length < 15) continue;
+    if (s.length > 240) s = s.slice(0, 237).replace(/\s+\S*$/, "") + "…";
+    const k = s.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 60);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(s);
+    if (out.length >= 5) break;
+  }
+  return out;
+}
+
+async function aiPointsGenerate(job: AiPointsJob): Promise<string[]> {
+  // Full text of one report grounds the points; the other reports add facts.
+  let text = "";
+  for (const u of job.urls) {
+    const t = await withTimeout(12_000, async () => fetchArticleText(u)).catch(() => "");
+    if (t.length >= 400) { text = t.slice(0, 3500); break; }
+  }
+  const reports = job.reports
+    .map((r) => `- [${r.source}] ${r.headline}${r.summary ? `: ${r.summary}` : ""}`)
+    .join("\n");
+  const prompt = `You write the bullet points under a news story card in a mobile news app.
+Using ONLY the reporting below, write 5 short bullet points about this story.
+Rules:
+- Each point is one complete sentence of at most 22 words.
+- Point 1 says what happened. The others add the most important facts: numbers, names, dates, causes, reactions and what happens next.
+- Every fact must come from the reporting below. No outside knowledge, no guessing.
+- No repeated facts, no opinions, no phrases like "according to reports".
+- If the reporting holds fewer than 5 distinct facts, write fewer points rather than inventing one.
+Return JSON only: {"points": ["...", "..."]}
+
+STORY: ${job.headline}
+
+REPORTS:
+${reports}
+${text ? `\nFULL TEXT OF ONE REPORT:\n${text}\n` : ""}`;
+  const raw = await withTimeout(30_000, (signal) =>
+    callMistral(prompt, 500, { task: "ai-feed-points", background: true, jsonMode: true, temperature: 0.2, signal }),
+  );
+  return aiPointsParse(raw);
+}
+
+async function aiPointsSave(key: string, entry: AiPointsEntry, headline: string): Promise<void> {
+  try {
+    const { pool } = await import("@workspace/db");
+    await pool.query(
+      `insert into ireader_ai_points (key, points, article_count, headline, updated_at)
+       values ($1, $2, $3, $4, now())
+       on conflict (key) do update set points = excluded.points,
+         article_count = excluded.article_count, headline = excluded.headline, updated_at = now()`,
+      [key, entry.points, entry.n, headline.slice(0, 300)],
+    );
+  } catch (err) {
+    aiPointsStats.dbErrors++;
+    aiPointsStats.lastError = `db save: ${err instanceof Error ? err.message : String(err)}`.slice(0, 200);
+  }
+}
+
+async function aiPointsLoadFromDb(): Promise<void> {
+  try {
+    const { pool } = await import("@workspace/db");
+    const r = await pool.query<{ key: string; points: string[]; article_count: number; updated_at: Date }>(
+      `select key, points, article_count, updated_at from ireader_ai_points
+       where updated_at > now() - interval '4 days'
+       order by updated_at desc limit ${AI_POINTS_MAX_ENTRIES}`,
+    );
+    // Oldest first so Map insertion order matches age for pruning.
+    for (const row of r.rows.reverse()) {
+      if (!Array.isArray(row.points) || row.points.length === 0) continue;
+      if (aiPointsStore.has(row.key)) continue;
+      aiPointsStore.set(row.key, { points: row.points, n: row.article_count, at: new Date(row.updated_at).getTime() });
+    }
+    aiPointsStats.dbLoaded = r.rows.length;
+    // Rows nobody can use any more.
+    await pool.query(`delete from ireader_ai_points where updated_at < now() - interval '7 days'`);
+  } catch (err) {
+    aiPointsStats.dbErrors++;
+    aiPointsStats.lastError = `db load: ${err instanceof Error ? err.message : String(err)}`.slice(0, 200);
+  }
+}
+
+async function aiPointsRun(): Promise<void> {
+  if (aiPointsRunning) return;
+  aiPointsRunning = true;
+  try {
+    while (aiPointsQueue.length > 0) {
+      // Mistral paused (429 / key problem): wait it out instead of burning jobs.
+      if (Date.now() < mistralPausedUntil) {
+        await sleep(Math.min(60_000, mistralPausedUntil - Date.now() + 500));
+        continue;
+      }
+      const job = aiPointsQueue.shift()!;
+      try {
+        const points = await aiPointsGenerate(job);
+        if (points.length < 3) throw new Error(`only ${points.length} points`);
+        const entry: AiPointsEntry = { points, n: job.n, at: Date.now() };
+        aiPointsStore.delete(job.key);
+        aiPointsStore.set(job.key, entry);
+        aiPointsFailedAt.delete(job.key);
+        aiPointsStats.generated++;
+        aiPointsStats.lastOkAt = Date.now();
+        void aiPointsSave(job.key, entry, job.headline);
+      } catch (err) {
+        aiPointsStats.failed++;
+        aiPointsStats.lastError = (err instanceof Error ? err.message : String(err)).slice(0, 200);
+        aiPointsFailedAt.set(job.key, Date.now());
+      } finally {
+        aiPointsQueued.delete(job.key);
+      }
+      pruneCache(aiPointsStore, AI_POINTS_MAX_ENTRIES, (v) => Date.now() - v.at > AI_POINTS_TTL_MS);
+      pruneCache(aiPointsFailedAt, 500, (t) => Date.now() - t > AI_POINTS_FAIL_BACKOFF_MS);
+      await sleep(AI_POINTS_SPACING_MS);
+    }
+  } finally {
+    aiPointsRunning = false;
+  }
+}
+
+function aiPointsSweep(): void {
+  for (const topic of AI_POINTS_TOPICS) {
+    const entry = cache.get(topic);
+    if (entry?.data?.length) aiPointsQueueFeed(topic, entry.data);
+  }
+}
+
+// Boot: load saved points (the table is created by ensureSchema at boot, so
+// give it a moment), then queue whatever the restored feeds still need. After
+// that, sweep every 10 minutes so new top stories get points without anyone
+// opening the app.
+setTimeout(() => {
+  void aiPointsLoadFromDb().finally(aiPointsSweep);
+}, 20_000).unref();
+setInterval(aiPointsSweep, 10 * 60_000).unref();
+
+router.get("/ai-points/status", (_req, res) => {
+  const perTopic: Record<string, { top: number; ready: number }> = {};
+  for (const topic of AI_POINTS_TOPICS) {
+    const units = aiPointsUnits(cache.get(topic)?.data ?? []).slice(0, AI_POINTS_PER_TOPIC);
+    perTopic[topic] = { top: units.length, ready: units.filter((u) => aiPointsFor(u.key)).length };
+  }
+  res.json({
+    enabled: hasBulkProvider(),
+    stored: aiPointsStore.size,
+    queued: aiPointsQueue.length,
+    running: aiPointsRunning,
+    generated: aiPointsStats.generated,
+    failed: aiPointsStats.failed,
+    lastOkAt: aiPointsStats.lastOkAt ? new Date(aiPointsStats.lastOkAt).toISOString() : null,
+    lastError: aiPointsStats.lastError || null,
+    dbLoaded: aiPointsStats.dbLoaded,
+    dbErrors: aiPointsStats.dbErrors,
+    perTopic,
+  });
+});
+
 router.get("/feed", async (req, res) => {
   const topic = String(req.query["topic"] ?? "top").toLowerCase();
   const refresh = req.query["refresh"] === "1";
@@ -4931,7 +5249,15 @@ router.get("/feed", async (req, res) => {
   const cached = cache.get(topic);
   const isFresh = cached && Date.now() - cached.at < ttlFor(topic);
 
+  // AI Feed asks with points=1: same feed, plus the preloaded AI points on
+  // each story that has them. Anything missing is queued at the front.
+  const withPoints = req.query["points"] === "1";
   const respond = (feed: FeedItem[], extra: Record<string, unknown> = {}) => {
+    if (withPoints) {
+      aiPointsQueueFeed(topic, feed, true);
+      res.json({ feed: attachAiPoints(feed), ...extra });
+      return;
+    }
     res.json({ feed, ...extra });
   };
 
@@ -4944,6 +5270,7 @@ router.get("/feed", async (req, res) => {
       if (feed.length > 0) {
         cache.set(topic, { at: Date.now(), data: feed });
         persistFeedCache();
+        aiPointsQueueFeed(topic, feed);
       }
       respond(feed.length > 0 ? feed : (cached?.data ?? []), { cached: false, forced: true });
     } catch {
@@ -4973,6 +5300,7 @@ router.get("/feed", async (req, res) => {
     p = buildFreshFeed(topic)
       .then((feed) => {
         cache.set(topic, { at: Date.now(), data: feed });
+        aiPointsQueueFeed(topic, feed);
         return feed;
       })
       .finally(() => {

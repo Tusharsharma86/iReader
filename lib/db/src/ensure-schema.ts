@@ -1,12 +1,12 @@
 import { is, SQL } from "drizzle-orm";
 import { PgDialect, getTableConfig, type PgTable } from "drizzle-orm/pg-core";
 import type pg from "pg";
-import { notificationPrefsTable, pushTokensTable } from "./schema";
+import { aiPointsTable, notificationPrefsTable, pushTokensTable } from "./schema";
 
 // Tables this server owns. Only these are touched. The same database also
 // holds other apps' tables (e.g. fintraq_docs), so never sync the whole
 // schema with drizzle-kit push: its --force mode drops tables it doesn't know.
-const OWNED_TABLES: PgTable[] = [pushTokensTable, notificationPrefsTable];
+const OWNED_TABLES: PgTable[] = [pushTokensTable, notificationPrefsTable, aiPointsTable];
 
 const dialect = new PgDialect();
 
@@ -44,6 +44,11 @@ export function ensureSchemaStatements(): string[] {
     const cfg = getTableConfig(table);
     const name = `${q(cfg.schema ?? "public")}.${q(cfg.name)}`;
     out.push(`CREATE TABLE IF NOT EXISTS ${name} (${cfg.columns.map(columnDef).join(", ")})`);
+    // A table this server creates is only ever read and written by the
+    // server (owner role, which RLS does not restrict). Turn RLS on so the
+    // public Supabase API can't read or write it. Runs only when the table
+    // is created, never on existing tables.
+    out.push(`ALTER TABLE ${name} ENABLE ROW LEVEL SECURITY`);
     for (const col of cfg.columns) {
       if (col.primary) continue;
       out.push(`ALTER TABLE ${name} ADD COLUMN IF NOT EXISTS ${columnDef(col)}`);
@@ -65,7 +70,8 @@ export async function ensureSchema(pool: pg.Pool): Promise<{ added: string[] }> 
     // Only run statements for what's missing, so a normal boot takes no
     // table locks at all.
     const todo = ensureSchemaStatements().filter((stmt) => {
-      const m = /^CREATE TABLE IF NOT EXISTS "public"\."([^"]+)"/.exec(stmt);
+      const m = /^CREATE TABLE IF NOT EXISTS "public"\."([^"]+)"/.exec(stmt)
+        ?? /^ALTER TABLE "public"\."([^"]+)" ENABLE ROW LEVEL SECURITY/.exec(stmt);
       if (m) return ![...had].some((c) => c.startsWith(`${m[1]}.`));
       const a = /^ALTER TABLE "public"\."([^"]+)" ADD COLUMN IF NOT EXISTS "([^"]+)"/.exec(stmt);
       return a ? !had.has(`${a[1]}.${a[2]}`) : true;

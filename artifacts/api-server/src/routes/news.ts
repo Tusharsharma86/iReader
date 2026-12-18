@@ -2472,6 +2472,35 @@ function themeSummary(theme: string, arts: NewsDataArticle[]): string | null {
   return null;
 }
 
+// ── Importance-weighted decay (shared with the app's rankers) ────────────────
+// A story's weight grows with how many distinct outlets carry it and with the
+// best outlet's standing; its half-life grows with breadth too. So a story
+// eight outlets ran two days ago still sits above a fresh one-outlet item,
+// while ordinary news fades within hours. Keep in step with
+// iReader-app utils/importance.ts.
+const RANK_TIER_1 = new Set(["Reuters", "AP", "Associated Press", "BBC", "BBC World", "AFP", "Bloomberg",
+  "The New York Times", "NYT World", "The Washington Post", "Financial Times", "The Wall Street Journal", "The Guardian"]);
+const RANK_TIER_2 = new Set(["TechCrunch", "The Verge", "Ars Technica", "Wired", "CNBC", "CNBC TV18", "CNN",
+  "Al Jazeera", "NPR", "NPR World", "Forbes", "Time", "NDTV", "Hindustan Times", "The Hindu", "Indian Express",
+  "Economic Times", "Livemint", "Mint", "The Print", "Scroll.in", "India Today", "Times of India"]);
+function rankSourceWeight(name?: string | null): number {
+  if (!name) return 0.3;
+  if (RANK_TIER_1.has(name)) return 1.0;
+  if (RANK_TIER_2.has(name)) return 0.7;
+  return 0.3;
+}
+function importanceDecayScore(publishers: string[], articleCount: number, hoursOld: number, isRail = false): number {
+  const names = [...new Set(publishers.filter(Boolean))];
+  const pubs = Math.max(1, names.length);
+  // Extra articles from the same outlets add a little (follow-ups, live pages).
+  const breadth = isRail ? 1 : pubs + 0.3 * Math.max(0, articleCount - pubs);
+  const quality = names.reduce((m, n) => Math.max(m, rankSourceWeight(n)), names.length ? 0 : 0.3);
+  const base = isRail ? 2.6 : 2 + 3 * Math.log2(breadth);
+  const weight = base * (0.7 + 0.3 * quality);
+  const halfLife = 6 * (1 + Math.log2(breadth));
+  return weight * Math.pow(0.5, Math.max(0, hoursOld) / halfLife);
+}
+
 async function buildMixedFeed(articles: NewsDataArticle[], groups: number[][], topic = ""): Promise<FeedItem[]> {
   const now = Date.now();
   const scored: Array<{ item: FeedItem; score: number }> = [];
@@ -2496,18 +2525,12 @@ async function buildMixedFeed(articles: NewsDataArticle[], groups: number[][], t
     if (ga.length === 0) continue;
     const newest = Math.max(...ga.map(a => a.pubDate ? Date.parse(a.pubDate) : 0));
     const hoursOld = Math.max(0, (now - newest) / 3_600_000);
-    // Hard age cap on event clusters: a cluster whose newest article is >24h
-    // old is stale and shouldn't surface (was showing 41h Shivakumar cluster).
-    if (hoursOld > 24 && ga.length >= 3) continue;
+    // Event clusters: ranking (importance x decay) decides, not a flat 24h
+    // cut — a big story stays findable if the reader skipped a day. 72h is
+    // only the outer limit for anything still listed as one live story.
+    if (hoursOld > 72 && ga.length >= 3) continue;
     if (ga.length >= 3) {
-      const recentCount = ga.filter(a => {
-        const ms = a.pubDate ? Date.parse(a.pubDate) : 0;
-        return now - ms < 3 * 3_600_000;
-      }).length;
-      const velocity = recentCount / ga.length;
-      const freshness = 1 / (hoursOld + 1);
-      const relevance = Math.log(ga.length + 1);
-      const score = velocity * 0.4 + freshness * 0.35 + relevance * 0.25;
+      const score = importanceDecayScore(ga.map(a => a.source_name ?? a.source_id ?? ""), ga.length, hoursOld);
       clusterInfos.push({ ga, score, hoursOld });
     } else {
       for (const a of ga) singletonArts.push(a);
@@ -2602,7 +2625,10 @@ async function buildMixedFeed(articles: NewsDataArticle[], groups: number[][], t
       if (hoursOld > 24) { for (const a of display) { if (now - (Date.parse(a.pubDate ?? "") || 0) > MEMBER_FRESH_MS) catchUpPool.push(a); } return; }
       for (const a of display) claimed.add(a);
       const cards = buildFallbackStories(display);
-      const score = (1 / (hoursOld + 1)) * 0.4 + Math.log(display.length + 1) * 0.25 + 0.08;
+      // Rail = different stories on one subject: ranked as a slightly
+      // weighted single by its newest member, never as multi-outlet coverage.
+      const lead = display.reduce((b, a) => (Date.parse(a.pubDate ?? "") || 0) > (Date.parse(b.pubDate ?? "") || 0) ? a : b, display[0]!);
+      const score = importanceDecayScore([lead.source_name ?? lead.source_id ?? ""], 1, hoursOld, true);
       scored.push({ item: { type: "cluster", topicTitle: theme, topicSummary: themeDigest(display), articles: cards, collection: true }, score });
     });
 
@@ -2620,10 +2646,8 @@ async function buildMixedFeed(articles: NewsDataArticle[], groups: number[][], t
         const cards = buildFallbackStories(catchUp);
         scored.push({
           item: { type: "cluster", topicTitle: "Catch Up · Big Stories This Week", topicSummary: themeDigest(catchUp), articles: cards, collection: true },
-          // Above stale singles (~0.09) so it's actually findable, below every
-          // fresh rail and recent story. 0.04 buried it at the very bottom of
-          // a 300-item feed — users couldn't find it at all.
-          score: 0.15,
+          // About where a ~10h-old single lands: findable, below fresh news.
+          score: 0.6,
         });
       }
     }
@@ -2634,9 +2658,9 @@ async function buildMixedFeed(articles: NewsDataArticle[], groups: number[][], t
     if (claimed.has(a)) continue;
     const pubMs = a.pubDate ? Date.parse(a.pubDate) : 0;
     const ah = Math.max(0, (now - pubMs) / 3_600_000);
-    const velocity = ah < 1 ? 1 : Math.exp(-0.5 * (ah - 1));
-    const freshness = 1 / (ah + 1);
-    const score = velocity * 0.4 + freshness * 0.35 + 0.3 * 0.25;
+    // Lone items older than a week are dead weight at the bottom of the feed.
+    if (ah > 7 * 24) continue;
+    const score = importanceDecayScore([a.source_name ?? a.source_id ?? ""], 1, ah);
     const [card] = buildFallbackStories([a]);
     if (card) scored.push({ item: { ...card, type: "article" }, score });
   }
@@ -2914,9 +2938,10 @@ async function buildBreakingFeed(): Promise<FeedItem[]> {
 
   // Require real breaking signal — freshness alone (max 8pts) cannot clear this bar.
   // Articles need a BREAKING_HIGHPRIORITY_RE match (+20) to pass.
-  // An 8h cutoff was computed here but never applied, so a keyword hit (+20) let
-  // days- or weeks-old stories into Breaking. Hard cap: 24h, undated out.
-  const BREAKING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  // Outer limit only: keeps weeks-old keyword matches out (Nov 12 Nvidia items
+  // sat in Breaking on Dec 18). Within 72h, importance x decay ranks, so a big
+  // story from two days ago stays above minor fresh items.
+  const BREAKING_MAX_AGE_MS = 72 * 60 * 60 * 1000;
   const recent = scored
     .filter(({ a, score }) => {
       const ms = a.pubDate ? Date.parse(a.pubDate) : 0;

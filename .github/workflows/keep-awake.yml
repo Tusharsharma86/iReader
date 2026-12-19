@@ -1,0 +1,26 @@
+# Free Render sleeps after 15 minutes without requests, which freezes the
+# background AI-points worker. Ping it so it keeps working, and refresh the
+# feeds every 30 minutes so new top stories get points before anyone opens
+# the app. One always-on free service uses ~744 of Render's 750 free
+# instance hours a month.
+name: Keep server awake
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # wake ping
+    - cron: "5,35 * * * *"   # feed refresh
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping
+        run: |
+          if [ "${{ github.event.schedule }}" = "5,35 * * * *" ]; then
+            url="https://ireader.onrender.com/api/news/cron/poll"
+          else
+            url="https://ireader.onrender.com/api/news/ai-points/status"
+          fi
+          curl -fsS --max-time 90 --retry 2 --retry-delay 20 -o /dev/null -w "%{http_code} $url\n" "$url" || true

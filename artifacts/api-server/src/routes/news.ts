@@ -4935,7 +4935,7 @@ router.get("/briefing", async (req, res) => {
 // call at a time; a story is generated once and only regenerated when its
 // cluster grows by several reports. Groq stays reserved for readers.
 const AI_POINTS_TOPICS = ["breaking", "technology", "india-politics", "geopolitics", "markets", "business"];
-const AI_POINTS_PER_TOPIC = 30;          // top stories per tab that get points
+const AI_POINTS_PER_TOPIC = 40;          // top stories per tab that get points (by rank, as the app shows them)
 const AI_POINTS_MAX_ENTRIES = 800;       // in-memory cap (~1 KB each)
 const AI_POINTS_TTL_MS = 4 * 24 * 3_600_000;
 const AI_POINTS_REGEN_GROWTH = 3;        // new reports before a cluster is redone
@@ -4961,7 +4961,9 @@ const aiPointsQueue: AiPointsJob[] = [];
 const aiPointsQueued = new Set<string>();
 const aiPointsFailedAt = new Map<string, number>();
 let aiPointsRunning = false;
-const aiPointsStats = { generated: 0, failed: 0, rateLimited: 0, lastError: "", lastOkAt: 0, dbLoaded: 0, dbErrors: 0 };
+let aiPoints429Streak = 0;
+let aiPointsPausedUntil = 0;
+const aiPointsStats = { generated: 0, failed: 0, rateLimited: 0, lastFailure: "", lastError: "", lastOkAt: 0, dbLoaded: 0, dbErrors: 0 };
 
 function aiPointsCardUrl(c: StoryCard): string {
   return canonicalizeUrl(c.sources?.[0]?.url ?? "");
@@ -4975,6 +4977,23 @@ function aiPointsClusterKey(cards: StoryCard[]): string {
 }
 function aiPointsArticleKey(c: StoryCard): string {
   return "a:" + cardSignature(c);
+}
+
+// The app splits theme rails into single cards and orders every card by
+// importance x decay, so the stories it shows first are not the feed's first
+// units. Rank the same way before taking the top of each tab.
+function aiPointsRankUnits(units: AiPointsUnit[]): AiPointsUnit[] {
+  const now = Date.now();
+  return units
+    .map((u) => {
+      let newest = 0;
+      for (const c of u.cards) { const t = Date.parse(c.publishedAt ?? ""); if (Number.isFinite(t) && t > newest) newest = t; }
+      const hoursOld = newest ? Math.max(0, (now - newest) / 3_600_000) : 48;
+      const pubs = u.cards.flatMap((c) => (c.sources ?? []).map((x) => x.name ?? ""));
+      return { u, score: importanceDecayScore(pubs, u.cards.length, hoursOld) };
+    })
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.u);
 }
 
 // Same units the app shows: event clusters as one story, theme collections
@@ -5040,7 +5059,7 @@ function aiPointsQueueFeed(topic: string, feed: FeedItem[], front = false): numb
   if (!hasBulkProvider()) return 0;
   if (!AI_POINTS_TOPICS.includes(topic) || !Array.isArray(feed)) return 0;
   const jobs: AiPointsJob[] = [];
-  for (const unit of aiPointsUnits(feed).slice(0, AI_POINTS_PER_TOPIC)) {
+  for (const unit of aiPointsRankUnits(aiPointsUnits(feed)).slice(0, AI_POINTS_PER_TOPIC)) {
     if (!aiPointsNeeds(unit)) continue;
     // Copy strings out of the cached feed (detach) so a job never pins it.
     jobs.push(detachStrings({
@@ -5175,19 +5194,23 @@ async function aiPointsRun(): Promise<void> {
   try {
     while (aiPointsQueue.length > 0) {
       // Mistral paused (429 / key problem): wait it out instead of burning jobs.
-      if (Date.now() < mistralPausedUntil) {
-        await sleep(Math.min(60_000, mistralPausedUntil - Date.now() + 500));
+      const pausedUntil = Math.max(mistralPausedUntil, aiPointsPausedUntil);
+      if (Date.now() < pausedUntil) {
+        await sleep(Math.min(60_000, pausedUntil - Date.now() + 500));
         continue;
       }
       const job = aiPointsQueue.shift()!;
       try {
         const points = await aiPointsGenerate(job);
-        if (points.length < 3) throw new Error(`only ${points.length} points`);
+        // A single report with a short blurb (full text blocked) honestly
+        // holds 2 facts; better 2 points than none.
+        if (points.length < 2) throw new Error(`only ${points.length} points`);
         const entry: AiPointsEntry = { points, n: job.n, at: Date.now() };
         aiPointsStore.delete(job.key);
         aiPointsStore.set(job.key, entry);
         aiPointsFailedAt.delete(job.key);
         aiPointsStats.generated++;
+        aiPoints429Streak = 0;
         aiPointsStats.lastOkAt = Date.now();
         void aiPointsSave(job.key, entry, job.headline);
       } catch (err) {
@@ -5197,11 +5220,17 @@ async function aiPointsRun(): Promise<void> {
         // at the front and wait for the pause (callMistral sets it on 429).
         if (/Mistral 429|mistral-paused|mistral-busy|rate.?limit/i.test(msg)) {
           aiPointsStats.rateLimited++;
-          if (Date.now() >= mistralPausedUntil) mistralPausedUntil = Date.now() + 20_000;
+          // Back off harder while 429s keep coming (20s, 40s ... 5 min), so
+          // the free tier's window can reset instead of each retry using it.
+          aiPoints429Streak = Math.min(aiPoints429Streak + 1, 5);
+          const wait = Math.min(300_000, 20_000 * 2 ** (aiPoints429Streak - 1));
+          // Only the points worker waits; clustering keeps its own 20s pause.
+          aiPointsPausedUntil = Date.now() + wait;
           aiPointsQueue.unshift(job);
           continue;
         }
         aiPointsStats.failed++;
+        aiPointsStats.lastFailure = msg;
         aiPointsFailedAt.set(job.key, Date.now());
       } finally {
         if (!aiPointsQueue.includes(job)) aiPointsQueued.delete(job.key);
@@ -5234,7 +5263,7 @@ setInterval(aiPointsSweep, 10 * 60_000).unref();
 router.get("/ai-points/status", (_req, res) => {
   const perTopic: Record<string, { top: number; ready: number }> = {};
   for (const topic of AI_POINTS_TOPICS) {
-    const units = aiPointsUnits(cache.get(topic)?.data ?? []).slice(0, AI_POINTS_PER_TOPIC);
+    const units = aiPointsRankUnits(aiPointsUnits(cache.get(topic)?.data ?? [])).slice(0, AI_POINTS_PER_TOPIC);
     perTopic[topic] = { top: units.length, ready: units.filter((u) => aiPointsFor(u.key)).length };
   }
   res.json({
@@ -5245,6 +5274,7 @@ router.get("/ai-points/status", (_req, res) => {
     generated: aiPointsStats.generated,
     failed: aiPointsStats.failed,
     rateLimited: aiPointsStats.rateLimited,
+    lastFailure: aiPointsStats.lastFailure || null,
     lastOkAt: aiPointsStats.lastOkAt ? new Date(aiPointsStats.lastOkAt).toISOString() : null,
     lastError: aiPointsStats.lastError || null,
     dbLoaded: aiPointsStats.dbLoaded,

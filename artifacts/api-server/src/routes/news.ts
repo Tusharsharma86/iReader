@@ -1265,7 +1265,8 @@ function extractOgImage(html: string): string | null {
   return null;
 }
 
-async function fetchOgImage(url: string): Promise<string | null> {
+// First ~96 KB of a page, up to </head>: enough for its meta tags.
+async function fetchPageHead(url: string): Promise<string | null> {
   if (!url) return null;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
@@ -1296,12 +1297,34 @@ async function fetchOgImage(url: string): Promise<string | null> {
     try {
       await reader.cancel();
     } catch {}
-    return extractOgImage(buf);
+    return buf;
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchOgImage(url: string): Promise<string | null> {
+  const head = await fetchPageHead(url);
+  return head ? extractOgImage(head) : null;
+}
+
+// The publisher's own one-line description of the story.
+function extractOgDescription(html: string): string | null {
+  const patterns = [
+    /<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:description["']/i,
+    /<meta[^>]+name=["']twitter:description["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:description["']/i,
+    /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(html);
+    if (m?.[1]) return m[1];
+  }
+  return null;
 }
 
 function parseRssFeed(
@@ -4935,12 +4958,15 @@ router.get("/briefing", async (req, res) => {
 // call at a time; a story is generated once and only regenerated when its
 // cluster grows by several reports. Groq stays reserved for readers.
 const AI_POINTS_TOPICS = ["breaking", "technology", "india-politics", "geopolitics", "markets", "business"];
-const AI_POINTS_PER_TOPIC = 40;          // top stories per tab that get points (by rank, as the app shows them)
-const AI_POINTS_MAX_ENTRIES = 800;       // in-memory cap (~1 KB each)
+const AI_POINTS_PER_TOPIC = 60;          // top stories per tab that get points (by rank, as the app shows them)
+const AI_POINTS_MAX_ENTRIES = 1200;      // in-memory cap (~1 KB each)
 const AI_POINTS_TTL_MS = 4 * 24 * 3_600_000;
 const AI_POINTS_REGEN_GROWTH = 3;        // new reports before a cluster is redone
 const AI_POINTS_REGEN_MIN_AGE_MS = 2 * 3_600_000;
-const AI_POINTS_FAIL_BACKOFF_MS = 30 * 60_000;
+// A story that gave under 2 points (short blurb, full text blocked) gives the
+// same next time; retrying it every 30 min was most of the Mistral calls.
+// The card shows its summary instead.
+const AI_POINTS_FAIL_BACKOFF_MS = 6 * 3_600_000;
 const AI_POINTS_QUEUE_MAX = 250;
 // Mistral's free tier also caps requests per second across the whole key,
 // and feed clustering uses the same key, so leave clear gaps.
@@ -5021,26 +5047,141 @@ function aiPointsFor(key: string): string[] | null {
   return e.points;
 }
 
+// ── Card summaries (AI Feed) ────────────────────────────────────────────────
+// Every AI Feed card shows a summary. Many feed blurbs are too short, only
+// repeat the headline, or are newsletter promos, so the app had nothing to
+// show on those cards. For those stories the server reads the publisher's own
+// description (og:description, page head only, no AI, no rate limit) in the
+// background for every story of every tab, and sends it as `cardSummary` in
+// /feed?points=1. Small: ~300 bytes a story, capped.
+const CARD_SUM_MAX_ENTRIES = 3000;
+const CARD_SUM_TTL_MS = 24 * 3_600_000;
+const CARD_SUM_EMPTY_TTL_MS = 3 * 3_600_000;   // page had no usable description: retry later
+const CARD_SUM_CONCURRENCY = 3;
+const CARD_SUM_QUEUE_MAX = 600;
+const CARD_PROMO_RE = /\b(become a .{0,20}member|subscribe|sign up|newsletter|click here|download the app|read more at)\b/i;
+
+const cardSumStore = new Map<string, { text: string; at: number }>();   // by canonical article url
+const cardSumQueue: string[] = [];
+const cardSumQueued = new Set<string>();
+let cardSumActive = 0;
+const cardSumStats = { fetched: 0, found: 0, empty: 0 };
+
+function cardTitleMatch(text: string, title: string): number {
+  const words = new Set(title.toLowerCase().match(/[a-z0-9]{4,}/g) ?? []);
+  if (words.size === 0) return 0;
+  return (text.toLowerCase().match(/[a-z0-9]{4,}/g) ?? []).filter((w) => words.has(w)).length / words.size;
+}
+function cardCleanText(raw: string | undefined | null): string {
+  return stripUrlJunk(stripHtml(decodeEntities(raw ?? ""))).replace(/\s+/g, " ").trim();
+}
+// Same test the app uses: long enough, not a promo, not just the headline.
+function cardSummaryGood(headline: string, text: string): boolean {
+  if (text.length < 40 || CARD_PROMO_RE.test(text)) return false;
+  if (cardTitleMatch(text, headline) >= 0.7 && text.length < headline.length * 1.6) return false;
+  return true;
+}
+function cardSumLookup(url: string): string {
+  const e = cardSumStore.get(url);
+  if (!e) return "";
+  return Date.now() - e.at > (e.text ? CARD_SUM_TTL_MS : CARD_SUM_EMPTY_TTL_MS) ? "" : e.text;
+}
+// Best text for a card: the feed's own summaries first, then the publishers'
+// descriptions. "" when nothing usable is known yet.
+function cardSummaryFor(headline: string, cards: StoryCard[], topicSummary?: string): string {
+  const cands = [topicSummary, ...cards.map((c) => c.summary)];
+  for (const raw of cands) {
+    const t = cardCleanText(raw);
+    if (cardSummaryGood(headline, t)) return t.length > 400 ? t.slice(0, 397).replace(/\s+\S*$/, "") + "…" : t;
+  }
+  for (const c of cards.slice(0, 4)) {
+    const t = cardSumLookup(aiPointsCardUrl(c));
+    if (t && cardSummaryGood(headline, t)) return t;
+  }
+  return "";
+}
+
+// An event cluster's own summary (theme collections are split into singles).
+function unitTopicSummary(feed: FeedItem[], unit: AiPointsUnit): string | undefined {
+  if (unit.cards.length < 2) return undefined;
+  const it = feed.find((x) => x.type === "cluster" && x.articles === unit.cards);
+  return it?.type === "cluster" ? it.topicSummary : undefined;
+}
+
+async function cardSumFetch(url: string): Promise<void> {
+  cardSumStats.fetched++;
+  let text = "";
+  try {
+    const head = await fetchPageHead(url);
+    const raw = head ? extractOgDescription(head) : null;
+    text = cardCleanText(raw).slice(0, 400);
+  } catch { /* leave empty */ }
+  if (text.length >= 40 && !CARD_PROMO_RE.test(text)) cardSumStats.found++;
+  else { text = ""; cardSumStats.empty++; }
+  // Copy out of the ~96 KB page head so the cache does not pin it.
+  cardSumStore.delete(url);
+  cardSumStore.set(url, { text: detachStrings(text), at: Date.now() });
+  pruneCache(cardSumStore, CARD_SUM_MAX_ENTRIES, (v) => Date.now() - v.at > CARD_SUM_TTL_MS);
+}
+
+function cardSumPump(): void {
+  while (cardSumActive < CARD_SUM_CONCURRENCY && cardSumQueue.length > 0) {
+    const url = cardSumQueue.shift()!;
+    cardSumActive++;
+    void cardSumFetch(url).finally(() => {
+      cardSumActive--;
+      cardSumQueued.delete(url);
+      cardSumPump();
+    });
+  }
+}
+
+// Queue a page read for every story of a tab that has no usable summary.
+// Reads up to 2 outlets per story, lead first.
+function cardSumQueueFeed(feed: FeedItem[], front = false): number {
+  if (!Array.isArray(feed)) return 0;
+  const urls: string[] = [];
+  for (const unit of aiPointsUnits(feed)) {
+    if (cardSummaryFor(unit.headline, unit.cards, unitTopicSummary(feed, unit))) continue;
+    for (const c of unit.cards.slice(0, 2)) {
+      const u = aiPointsCardUrl(c);
+      if (!u || cardSumQueued.has(u)) continue;
+      const e = cardSumStore.get(u);
+      if (e && Date.now() - e.at < (e.text ? CARD_SUM_TTL_MS : CARD_SUM_EMPTY_TTL_MS)) continue;  // already read
+      urls.push(detachStrings(u));
+    }
+  }
+  if (urls.length === 0) return 0;
+  for (const u of urls) cardSumQueued.add(u);
+  if (front) cardSumQueue.unshift(...urls); else cardSumQueue.push(...urls);
+  while (cardSumQueue.length > CARD_SUM_QUEUE_MAX) {
+    const dropped = cardSumQueue.pop();
+    if (dropped) cardSumQueued.delete(dropped);
+  }
+  cardSumPump();
+  return urls.length;
+}
+
 // Copy of the feed with `aiPoints` on every story that has them. The cached
 // feed itself is never mutated (the main feed does not carry points).
 function attachAiPoints(feed: FeedItem[]): FeedItem[] {
   return feed.map((it) => {
     if (it.type === "cluster") {
       if (it.collection) {
-        let changed = false;
         const articles = it.articles.map((c) => {
           const p = aiPointsFor(aiPointsArticleKey(c));
-          if (!p) return c;
-          changed = true;
-          return { ...c, aiPoints: p };
+          const cs = cardSummaryFor(c.headline ?? "", [c]);
+          return { ...c, ...(p ? { aiPoints: p } : {}), ...(cs ? { cardSummary: cs } : {}) };
         });
-        return changed ? { ...it, articles } : it;
+        return { ...it, articles };
       }
       const p = aiPointsFor(aiPointsClusterKey(it.articles));
-      return p ? { ...it, aiPoints: p } : it;
+      const cs = cardSummaryFor(it.topicTitle || it.articles[0]?.headline || "", it.articles, it.topicSummary);
+      return { ...it, ...(p ? { aiPoints: p } : {}), ...(cs ? { cardSummary: cs } : {}) };
     }
     const p = aiPointsFor(aiPointsArticleKey(it));
-    return p ? { ...it, aiPoints: p } : it;
+    const cs = cardSummaryFor(it.headline ?? "", [it]);
+    return { ...it, ...(p ? { aiPoints: p } : {}), ...(cs ? { cardSummary: cs } : {}) };
   }) as FeedItem[];
 }
 
@@ -5056,8 +5197,9 @@ function aiPointsNeeds(unit: AiPointsUnit): boolean {
 // Queue the top stories of one tab. `front` puts them ahead of other tabs'
 // work (a reader just opened this tab).
 function aiPointsQueueFeed(topic: string, feed: FeedItem[], front = false): number {
-  if (!hasBulkProvider()) return 0;
   if (!AI_POINTS_TOPICS.includes(topic) || !Array.isArray(feed)) return 0;
+  cardSumQueueFeed(feed, front);
+  if (!hasBulkProvider()) return 0;
   const jobs: AiPointsJob[] = [];
   for (const unit of aiPointsRankUnits(aiPointsUnits(feed)).slice(0, AI_POINTS_PER_TOPIC)) {
     if (!aiPointsNeeds(unit)) continue;
@@ -5236,7 +5378,7 @@ async function aiPointsRun(): Promise<void> {
         if (!aiPointsQueue.includes(job)) aiPointsQueued.delete(job.key);
       }
       pruneCache(aiPointsStore, AI_POINTS_MAX_ENTRIES, (v) => Date.now() - v.at > AI_POINTS_TTL_MS);
-      pruneCache(aiPointsFailedAt, 500, (t) => Date.now() - t > AI_POINTS_FAIL_BACKOFF_MS);
+      pruneCache(aiPointsFailedAt, 1500, (t) => Date.now() - t > AI_POINTS_FAIL_BACKOFF_MS);
       await sleep(AI_POINTS_SPACING_MS);
     }
   } finally {
@@ -5261,10 +5403,13 @@ setTimeout(() => {
 setInterval(aiPointsSweep, 10 * 60_000).unref();
 
 router.get("/ai-points/status", (_req, res) => {
-  const perTopic: Record<string, { top: number; ready: number }> = {};
+  const perTopic: Record<string, { top: number; ready: number; cards?: number; withSummary?: number }> = {};
   for (const topic of AI_POINTS_TOPICS) {
     const units = aiPointsRankUnits(aiPointsUnits(cache.get(topic)?.data ?? [])).slice(0, AI_POINTS_PER_TOPIC);
-    perTopic[topic] = { top: units.length, ready: units.filter((u) => aiPointsFor(u.key)).length };
+    const feed = cache.get(topic)?.data ?? [];
+    const all = aiPointsUnits(feed);
+    const withSummary = all.filter((u) => cardSummaryFor(u.headline, u.cards, unitTopicSummary(feed, u)) !== "").length;
+    perTopic[topic] = { top: units.length, ready: units.filter((u) => aiPointsFor(u.key)).length, cards: all.length, withSummary };
   }
   res.json({
     enabled: hasBulkProvider(),
@@ -5279,6 +5424,7 @@ router.get("/ai-points/status", (_req, res) => {
     lastError: aiPointsStats.lastError || null,
     dbLoaded: aiPointsStats.dbLoaded,
     dbErrors: aiPointsStats.dbErrors,
+    cardSummaries: { stored: cardSumStore.size, queued: cardSumQueue.length, ...cardSumStats },
     perTopic,
   });
 });
